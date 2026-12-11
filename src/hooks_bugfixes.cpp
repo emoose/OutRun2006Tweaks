@@ -957,20 +957,63 @@ class FixSpecularSign : public Hook
 		0x40000001, 0x80080000, 0x80FF0000,
 		0x0000FFFF };
 
+	// The reflective car paint (base texture + reflection cube): the arcade masks the specular as
+	// saturate(4 * v1 * t0 * (1 - t0.a)) before adding it. Car paint textures are DXT1 (alpha 1), so on the
+	// arcade the paint gets no vertex highlight at all; its shine is the cube reflection. The PC shader adds v1
+	// unmasked, which (with the sign fixed) washed the car's top white when it faced the sun.
+	static constexpr uint32_t PaintPs[] = {
+		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, // ps_1_1, def c2, 0, 0, 0, 1
+		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,                                     // tex t0, tex t1
+		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,                                     // mul_x2 r0.xyz, t0, v0
+		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,                                     // + mul r0.w, t0.w, v0.w
+		0x00000004, 0x80070001, 0x96FF0001, 0xB0FF0001, 0x90FF0001,                         // mad r1.xyz, 1-v1.w, t1.w, v1.w
+		0x40000001, 0x80080000, 0x90FF0000,                                                 // + mov r0.w, v0.w
+		0x00000004, 0x80070000, 0xB0E40001, 0x80E40001, 0x80E40000,                         // mad r0.xyz, t1, r1, r0
+		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,                                     // mul r0.w, r0.w, c7.w
+		0x00000002, 0x80070000, 0x80E40000, 0x90E40001,                                     // add r0.xyz, r0, v1
+		0x40000001, 0x80080000, 0x80FF0000,                                                 // + mov r0.w, r0.w
+		0x0000FFFF };
+	static constexpr uint32_t PaintPsFixed[] = {
+		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000,
+		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,
+		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,
+		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,
+		0x00000004, 0x80070001, 0x96FF0001, 0xB0FF0001, 0x90FF0001,
+		0x40000001, 0x80080000, 0x90FF0000,
+		0x00000004, 0x80070000, 0xB0E40001, 0x80E40001, 0x80E40000,
+		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,
+		0x00000005, 0x80070001, 0x90E40001, 0xB0E40000,                                     // mul r1.xyz, v1, t0
+		0x00000005, 0x82170001, 0x80E40001, 0xB6FF0000,                                     // mul_x4_sat r1.xyz, r1, 1-t0.a
+		0x00000002, 0x80070000, 0x80E40000, 0x80E40001,                                     // add r0.xyz, r0, r1
+		0x40000001, 0x80080000, 0x80FF0000,                                                 // + mov r0.w, r0.w
+		0x0000FFFF };
+
 	static void before_create_ps(safetyhook::Context& ctx)
 	{
 		if (!Settings::FixSpecularSign)
 			return;
 		auto** arg = reinterpret_cast<const uint32_t**>(ctx.esp + 4); // CreatePixelShader(device, tokens, out)
 		const uint32_t* t = *arg;
-		if (!t || memcmp(t, MeshPs, sizeof(MeshPs)) != 0)
+		if (!t)
 			return;
-		*arg = MeshPsFixed;
-		static bool logged = false;
-		if (!logged)
+		static bool loggedMesh = false, loggedPaint = false;
+		if (memcmp(t, MeshPs, sizeof(MeshPs)) == 0)
 		{
-			logged = true;
-			spdlog::info("FixSpecularSign: mesh material pixel shader now masks the specular with its second texture");
+			*arg = MeshPsFixed;
+			if (!loggedMesh)
+			{
+				loggedMesh = true;
+				spdlog::info("FixSpecularSign: mesh material pixel shader now masks the specular with its second texture");
+			}
+		}
+		else if (memcmp(t, PaintPs, sizeof(PaintPs)) == 0)
+		{
+			*arg = PaintPsFixed;
+			if (!loggedPaint)
+			{
+				loggedPaint = true;
+				spdlog::info("FixSpecularSign: car paint pixel shader now masks the specular like the arcade");
+			}
 		}
 	}
 
