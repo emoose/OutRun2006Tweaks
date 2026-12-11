@@ -24,6 +24,10 @@ namespace Settings
 		"not to be drawn. If lens flare is still present inside media/ then this will just patch game to load it from there instead." };
 	Setting<bool> FixIncorrectShading{ "Bugfixes", "FixIncorrectShading", true,
 		"Fixes incorrect shading on cutscene characters & certain stage models." };
+	Setting<bool> FixSpecularSign{ "Bugfixes", "FixSpecularSign", true,
+		"Fixes the car shine: the specular highlights were worked out for the side of the car facing away from the light, "
+		"so they rarely showed. Also lets mesh materials (the F50's rear grille) mask their highlight with the mesh pattern, "
+		"as the arcade does." };
 	Setting<bool> FixParticleRendering{ "Bugfixes", "FixParticleRendering", true,
 		"Fixes rendering of grass & gravel particles to match up with the console versions, and fixes issue with fireworks on Metropolis." };
 	Setting<bool> HideOnlineSigninText{ "Bugfixes", "HideOnlineSigninText", false,
@@ -919,3 +923,105 @@ public:
 	static MenuSelectionWrap instance;
 };
 MenuSelectionWrap MenuSelectionWrap::instance;
+
+// The game builds its lit vertex shaders at run time and creates them at 0x40F5BA
+// (CreateVertexShader(device, ebp = tokens, ...)). Their specular term is dp3 r5.y, r10, r3 (r10 = normal,
+// r3 = half vector) where the arcade OutRun 2 SP program uses -normal (r5.x, the diffuse term right after it,
+// is dp3 r5.x, -r10, c37 in both). With +normal, lit() put the highlight on the side facing away. The fix
+// sets the negate modifier on that one source token before the shader is created.
+class FixSpecularSign : public Hook
+{
+	inline static SafetyHookMid hook = {};
+	inline static SafetyHookMid psHook = {};
+	inline static int patched = 0;
+
+	// The two-texture "mesh" material (F50 rear grille): the arcade adds the specular masked by the second
+	// texture (a grey copy of the mesh), r0 = 2 t0 v0 + t1 v1, so glints show on the wires only. The PC
+	// shader binds t1 and adds v1 unmasked: add r0.xyz, r0, v1 -> mad r0.xyz, t1, v1, r0.
+	static constexpr uint32_t MeshPs[] = {
+		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, // ps_1_1, def c2, 0, 0, 0, 1
+		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,                                     // tex t0, tex t1
+		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,                                     // mul_x2 r0.xyz, t0, v0
+		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,                                     // + mul r0.w, t0.w, v0.w
+		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,                                     // mul r0.w, r0.w, c7.w
+		0x00000002, 0x80070000, 0x80E40000, 0x90E40001,                                     // add r0.xyz, r0, v1
+		0x40000001, 0x80080000, 0x80FF0000,                                                 // + mov r0.w, r0.w
+		0x0000FFFF };
+	static constexpr uint32_t MeshPsFixed[] = {
+		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000,
+		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,
+		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,
+		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,
+		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,
+		0x00000004, 0x80070000, 0xB0E40001, 0x90E40001, 0x80E40000,                         // mad r0.xyz, t1, v1, r0
+		0x40000001, 0x80080000, 0x80FF0000,
+		0x0000FFFF };
+
+	static void before_create_ps(safetyhook::Context& ctx)
+	{
+		if (!Settings::FixSpecularSign)
+			return;
+		auto** arg = reinterpret_cast<const uint32_t**>(ctx.esp + 4); // CreatePixelShader(device, tokens, out)
+		const uint32_t* t = *arg;
+		if (!t || memcmp(t, MeshPs, sizeof(MeshPs)) != 0)
+			return;
+		*arg = MeshPsFixed;
+		static bool logged = false;
+		if (!logged)
+		{
+			logged = true;
+			spdlog::info("FixSpecularSign: mesh material pixel shader now masks the specular with its second texture");
+		}
+	}
+
+	static void before_create(safetyhook::Context& ctx)
+	{
+		if (!Settings::FixSpecularSign)
+			return;
+		auto* t = reinterpret_cast<uint32_t*>(ctx.ebp);
+		if (!t || (t[0] & 0xFFFF0000) != 0xFFFE0000)
+			return;
+		for (int i = 1; i + 3 < 4096 && t[i] != 0x0000FFFF; i++)
+		{
+			// dp3 r5.y, r10, r3
+			if (t[i] == 0x00000008 && t[i + 1] == 0x80020005 && t[i + 2] == 0x80E4000A && t[i + 3] == 0x80E40003)
+			{
+				DWORD old;
+				if (VirtualProtect(&t[i + 2], 4, PAGE_READWRITE, &old))
+				{
+					t[i + 2] = 0x81E4000A; // -r10
+					VirtualProtect(&t[i + 2], 4, old, &old);
+					if (patched++ < 3)
+						spdlog::info("FixSpecularSign: specular normal negated in vertex shader tokens at {}", (void*)t);
+				}
+				break;
+			}
+		}
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "FixSpecularSign";
+	}
+
+	bool validate() override
+	{
+		return Settings::FixSpecularSign;
+	}
+
+	void declare_settings() override
+	{
+		// the shaders are built and created once, when the game starts
+		Settings::FixSpecularSign.needs_restart();
+	}
+
+	bool apply() override
+	{
+		hook = safetyhook::create_mid(Module::exe_ptr(0xF5BA), before_create);
+		psHook = safetyhook::create_mid(Module::exe_ptr(0xB431), before_create_ps);
+		return !!hook && !!psHook;
+	}
+	static FixSpecularSign instance;
+};
+FixSpecularSign FixSpecularSign::instance;
