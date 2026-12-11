@@ -924,69 +924,57 @@ public:
 };
 MenuSelectionWrap MenuSelectionWrap::instance;
 
-// The game builds its lit vertex shaders at run time and creates them at 0x40F5BA
-// (CreateVertexShader(device, ebp = tokens, ...)). Their specular term is dp3 r5.y, r10, r3 (r10 = normal,
-// r3 = half vector) where the arcade OutRun 2 SP program uses -normal (r5.x, the diffuse term right after it,
-// is dp3 r5.x, -r10, c37 in both). With +normal, lit() put the highlight on the side facing away. The fix
-// sets the negate modifier on that one source token before the shader is created.
+// Two bugs in how the PC port builds its lit material shaders.
+//
+// (1) Vertex shaders are joined from fragments in VsUnit_Lighting. The specular fragment at 0x61FC88 works out its
+// diffuse with -r10 (dp3 r5.x, -r10, c37) but its specular with +r10 (dp3 r5.y, r10, r3), so lit() put the
+// highlight on the side facing away from the light. The game's own point-light fragment uses -r10 for both, and
+// so does the arcade OutRun 2 SP program. The inverted-normal fragment at 0x61FDC8 (materials with flag w & 4)
+// holds the same dp3 but uses +r10 for both terms, so it is already right and stays as it is. One token fixes it.
+//
+// (2) The pixel shader builder (0x40B200) emulates the Xbox register combiners. It skips every combiner stage
+// that writes V1 (the specular register, which ps_1_1 cannot write to: second key & 0xF0 == 0x50), but still
+// ends with the Xbox final combiner's default R0 + V1, so the specular is added unmasked. The stages it drops are
+// the masks: (0x09050000, 0x50) V1 = T1 * V1 (the F50 grille: glints on the wires only) and (0x05080000, 0x50),
+// (0x05380000, 0x20050) V1 = V1 * T0, then V1 = 4 * V1 * (1 - T0.a) (reflective car paint; paint textures are DXT1
+// with alpha 1, so on the arcade the paint gets no vertex highlight and its shine is the cube reflection). Without
+// them the fixed highlight washed the car tops white. The fix reads the combiner keys the builder emitted and,
+// when such stages are present, replays them into a spare register just before the final combiner, which then
+// adds that register instead of V1. Works for the ps_1_1 builder and the ps_1_4 one (AMD, or cards whose top
+// pixel shader version is 1.4), and whatever the other shader settings changed.
 class FixSpecularSign : public Hook
 {
-	inline static SafetyHookMid hook = {};
 	inline static SafetyHookMid psHook = {};
-	inline static int patched = 0;
 
-	// The two-texture "mesh" material (F50 rear grille): the arcade adds the specular masked by the second
-	// texture (a grey copy of the mesh), r0 = 2 t0 v0 + t1 v1, so glints show on the wires only. The PC
-	// shader binds t1 and adds v1 unmasked: add r0.xyz, r0, v1 -> mad r0.xyz, t1, v1, r0.
-	static constexpr uint32_t MeshPs[] = {
-		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, // ps_1_1, def c2, 0, 0, 0, 1
-		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,                                     // tex t0, tex t1
-		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,                                     // mul_x2 r0.xyz, t0, v0
-		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,                                     // + mul r0.w, t0.w, v0.w
-		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,                                     // mul r0.w, r0.w, c7.w
-		0x00000002, 0x80070000, 0x80E40000, 0x90E40001,                                     // add r0.xyz, r0, v1
-		0x40000001, 0x80080000, 0x80FF0000,                                                 // + mov r0.w, r0.w
-		0x0000FFFF };
-	static constexpr uint32_t MeshPsFixed[] = {
-		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000,
-		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,
-		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,
-		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,
-		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,
-		0x00000004, 0x80070000, 0xB0E40001, 0x90E40001, 0x80E40000,                         // mad r0.xyz, t1, v1, r0
-		0x40000001, 0x80080000, 0x80FF0000,
-		0x0000FFFF };
+	// dp3 r5.y, r10, r3 in the specular fragment; the source token below is the r10 one
+	static constexpr int SpecularNormalToken_Addr = 0x21FD18;
+	static constexpr uint32_t SpecularNormalToken_Orig = 0x80E4000A; // r10
+	static constexpr uint32_t SpecularNormalToken_Fixed = 0x81E4000A; // -r10
 
-	// The reflective car paint (base texture + reflection cube): the arcade masks the specular as
-	// saturate(4 * v1 * t0 * (1 - t0.a)) before adding it. Car paint textures are DXT1 (alpha 1), so on the
-	// arcade the paint gets no vertex highlight at all; its shine is the cube reflection. The PC shader adds v1
-	// unmasked, which (with the sign fixed) washed the car's top white when it faced the sun.
-	static constexpr uint32_t PaintPs[] = {
-		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000, // ps_1_1, def c2, 0, 0, 0, 1
-		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,                                     // tex t0, tex t1
-		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,                                     // mul_x2 r0.xyz, t0, v0
-		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,                                     // + mul r0.w, t0.w, v0.w
-		0x00000004, 0x80070001, 0x96FF0001, 0xB0FF0001, 0x90FF0001,                         // mad r1.xyz, 1-v1.w, t1.w, v1.w
-		0x40000001, 0x80080000, 0x90FF0000,                                                 // + mov r0.w, v0.w
-		0x00000004, 0x80070000, 0xB0E40001, 0x80E40001, 0x80E40000,                         // mad r0.xyz, t1, r1, r0
-		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,                                     // mul r0.w, r0.w, c7.w
-		0x00000002, 0x80070000, 0x80E40000, 0x90E40001,                                     // add r0.xyz, r0, v1
-		0x40000001, 0x80080000, 0x80FF0000,                                                 // + mov r0.w, r0.w
-		0x0000FFFF };
-	static constexpr uint32_t PaintPsFixed[] = {
-		0xFFFF0101, 0x00000051, 0xA00F0002, 0x00000000, 0x00000000, 0x00000000, 0x3F800000,
-		0x00000042, 0xB00F0000, 0x00000042, 0xB00F0001,
-		0x00000005, 0x81070000, 0xB0E40000, 0x90E40000,
-		0x40000005, 0x80080000, 0xB0FF0000, 0x90FF0000,
-		0x00000004, 0x80070001, 0x96FF0001, 0xB0FF0001, 0x90FF0001,
-		0x40000001, 0x80080000, 0x90FF0000,
-		0x00000004, 0x80070000, 0xB0E40001, 0x80E40001, 0x80E40000,
-		0x00000005, 0x80080000, 0x80FF0000, 0xA0FF0007,
-		0x00000005, 0x80070001, 0x90E40001, 0xB0E40000,                                     // mul r1.xyz, v1, t0
-		0x00000005, 0x82170001, 0x80E40001, 0xB6FF0000,                                     // mul_x4_sat r1.xyz, r1, 1-t0.a
-		0x00000002, 0x80070000, 0x80E40000, 0x80E40001,                                     // add r0.xyz, r0, r1
-		0x40000001, 0x80080000, 0x80FF0000,                                                 // + mov r0.w, r0.w
-		0x0000FFFF };
+	static constexpr int CreatePixelShader_Addr = 0xB431;
+
+	// ConstructPixelShaderProgram's output: colour op keys, their second words, entry count in the low nibble
+	static constexpr int PsdColorOp_Addr = 0x49BCC0;
+	static constexpr int PsdColorOp2_Addr = 0x49BCF0;
+	static constexpr int PsdCount_Addr = 0x49BD14;
+	static constexpr uint32_t MaxCombinerEntries = 9;
+
+	// Xbox register -> PC register token, per builder
+	struct Regs
+	{
+		uint32_t version;
+		uint32_t t0, t0_comp_a, t1; // Xbox T0, 1 - T0.a, T1 as sources
+		uint32_t scratch_dst, scratch_src; // Xbox R1 (free once the stages are done)
+		uint32_t finalR0; // source token of R0 in the final combiner's add
+	};
+	static constexpr Regs Ps11 = { 0xFFFF0101, 0xB0E40000, 0xB6FF0000, 0xB0E40001, 0x80070001, 0x80E40001, 0x80E40000 };
+	static constexpr Regs Ps14 = { 0xFFFF0104, 0x80E40000, 0x86FF0000, 0x80E40001, 0x80070005, 0x80E40005, 0x80E40004 };
+	static constexpr uint32_t V1 = 0x90E40001;
+	static constexpr uint32_t X4Sat = 0x02100000; // destination shift x4 + saturate
+
+	static constexpr size_t MaxTokens = 512;
+	inline static uint32_t fixedTokens[MaxTokens];
+	inline static int fixedCount = 0, failedCount = 0;
 
 	static void before_create_ps(safetyhook::Context& ctx)
 	{
@@ -996,50 +984,81 @@ class FixSpecularSign : public Hook
 		const uint32_t* t = *arg;
 		if (!t)
 			return;
-		static bool loggedMesh = false, loggedPaint = false;
-		if (memcmp(t, MeshPs, sizeof(MeshPs)) == 0)
-		{
-			*arg = MeshPsFixed;
-			if (!loggedMesh)
-			{
-				loggedMesh = true;
-				spdlog::info("FixSpecularSign: mesh material pixel shader now masks the specular with its second texture");
-			}
-		}
-		else if (memcmp(t, PaintPs, sizeof(PaintPs)) == 0)
-		{
-			*arg = PaintPsFixed;
-			if (!loggedPaint)
-			{
-				loggedPaint = true;
-				spdlog::info("FixSpecularSign: car paint pixel shader now masks the specular like the arcade");
-			}
-		}
-	}
+		const Regs* r = t[0] == Ps11.version ? &Ps11 : t[0] == Ps14.version ? &Ps14 : nullptr;
+		if (!r)
+			return;
 
-	static void before_create(safetyhook::Context& ctx)
-	{
-		if (!Settings::FixSpecularSign)
-			return;
-		auto* t = reinterpret_cast<uint32_t*>(ctx.ebp);
-		if (!t || (t[0] & 0xFFFF0000) != 0xFFFE0000)
-			return;
-		for (int i = 1; i + 3 < 4096 && t[i] != 0x0000FFFF; i++)
+		// Replay the dropped V1 stages, in order, as instructions on the scratch register
+		uint32_t extra[32];
+		size_t n = 0;
+		uint32_t cur = V1;
+		const uint32_t count = *Module::exe_ptr<uint32_t>(PsdCount_Addr) & 0xF;
+		const uint32_t* op = Module::exe_ptr<uint32_t>(PsdColorOp_Addr);
+		const uint32_t* op2 = Module::exe_ptr<uint32_t>(PsdColorOp2_Addr);
+		for (uint32_t i = 0; i < count && i < MaxCombinerEntries; i++)
 		{
-			// dp3 r5.y, r10, r3
-			if (t[i] == 0x00000008 && t[i + 1] == 0x80020005 && t[i + 2] == 0x80E4000A && t[i + 3] == 0x80E40003)
+			if ((op2[i] & 0xF0) != 0x50)
+				continue;
+			if (op[i] == 0 && op2[i] == 0x50)
+				continue; // empty stage
+			if (n + 4 > std::size(extra))
+				return;
+			if (op[i] == 0x09050000 && op2[i] == 0x50) // V1 = T1 * V1
 			{
-				DWORD old;
-				if (VirtualProtect(&t[i + 2], 4, PAGE_READWRITE, &old))
-				{
-					t[i + 2] = 0x81E4000A; // -r10
-					VirtualProtect(&t[i + 2], 4, old, &old);
-					if (patched++ < 3)
-						spdlog::info("FixSpecularSign: specular normal negated in vertex shader tokens at {}", (void*)t);
-				}
+				extra[n++] = 0x00000005; extra[n++] = r->scratch_dst; extra[n++] = r->t1; extra[n++] = cur;
+			}
+			else if (op[i] == 0x05080000 && op2[i] == 0x50) // V1 = V1 * T0
+			{
+				extra[n++] = 0x00000005; extra[n++] = r->scratch_dst; extra[n++] = cur; extra[n++] = r->t0;
+			}
+			else if (op[i] == 0x05380000 && op2[i] == 0x20050) // V1 = 4 * V1 * (1 - T0.a)
+			{
+				extra[n++] = 0x00000005; extra[n++] = r->scratch_dst | X4Sat; extra[n++] = cur; extra[n++] = r->t0_comp_a;
+			}
+			else
+				return; // a V1 stage we don't know: leave the shader as the game built it
+			cur = r->scratch_src;
+		}
+		if (n == 0)
+			return;
+
+		// Find the final combiner's add rD.xyz, R0, v1 (the last instruction before the closing co-issued mov)
+		size_t len = 0;
+		while (len < MaxTokens && t[len] != 0x0000FFFF)
+			len++;
+		if (len + 1 + n > MaxTokens)
+			return;
+		size_t add = 0;
+		for (size_t i = len; i-- > 1;)
+		{
+			if (i + 3 < len && t[i] == 0x00000002 && t[i + 1] == 0x80070000 && t[i + 2] == r->finalR0 && t[i + 3] == V1)
+			{
+				add = i;
 				break;
 			}
 		}
+		if (!add)
+			return;
+
+		memcpy(fixedTokens, t, add * 4);
+		memcpy(fixedTokens + add, extra, n * 4);
+		memcpy(fixedTokens + add + n, t + add, (len + 1 - add) * 4);
+		fixedTokens[add + n + 3] = cur;
+
+		// Check the device takes it (ps_1_x has 8 arithmetic slots) before handing it to the game
+		IDirect3DDevice9* device = reinterpret_cast<IDirect3DDevice9*>(ctx.eax);
+		IDirect3DPixelShader9* test = nullptr;
+		if (!device || FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(fixedTokens), &test)))
+		{
+			if (failedCount++ < 3)
+				spdlog::warn("FixSpecularSign: masked pixel shader rejected by the device, keeping the game's");
+			return;
+		}
+		test->Release();
+		*arg = fixedTokens;
+		if (fixedCount++ < 8)
+			spdlog::info("FixSpecularSign: ps_1_{} pixel shader masks its specular like the arcade ({} stage(s))",
+				r == &Ps11 ? 1 : 4, n / 4);
 	}
 
 public:
@@ -1061,9 +1080,15 @@ public:
 
 	bool apply() override
 	{
-		hook = safetyhook::create_mid(Module::exe_ptr(0xF5BA), before_create);
-		psHook = safetyhook::create_mid(Module::exe_ptr(0xB431), before_create_ps);
-		return !!hook && !!psHook;
+		uint32_t* token = Module::exe_ptr<uint32_t>(SpecularNormalToken_Addr);
+		if (*token != SpecularNormalToken_Orig)
+		{
+			spdlog::error("FixSpecularSign: unexpected vertex shader token {:08x}, not patching", *token);
+			return false;
+		}
+		Memory::VP::Patch<uint32_t>(token, SpecularNormalToken_Fixed);
+		psHook = safetyhook::create_mid(Module::exe_ptr(CreatePixelShader_Addr), before_create_ps);
+		return !!psHook;
 	}
 	static FixSpecularSign instance;
 };
