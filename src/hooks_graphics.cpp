@@ -92,15 +92,22 @@ public:
 		int* driver_chrsets = Module::exe_ptr<int>(0x2549B0);
 		int* heroine_chrsets = Module::exe_ptr<int>(0x2549C8);
 
+		// Both tables are indexed by character slot, so every character has an entry in
+		// each: the passenger table's Alberto and the driver table's girls are only reached
+		// when AllowCharacterSelection picks a girl to drive.
+
 		// Switch Alberto CHR_DR_M00 -> CHR_DR_MH00
 		driver_chrsets[0] = ChrSet::CHR_DR_MH00;
+		heroine_chrsets[0] = ChrSet::CHR_DR_MH00;
 		Memory::VP::Patch(Module::exe_ptr(0x87F41 + 1), { uint8_t(ChrSet::CHR_DR_MH00) }); // O2SP
 
 		// Switch Jennifer CHR_DR_L00 -> CHR_DR_LH00
+		driver_chrsets[3] = ChrSet::CHR_DR_LH00;
 		heroine_chrsets[3] = ChrSet::CHR_DR_LH00;
 		Memory::VP::Patch(Module::exe_ptr(0x8803A + 1), { uint8_t(ChrSet::CHR_DR_LH00) }); // O2SP
 
 		// Switch Clarissa CHR_DR_G00_* -> CHR_DR_GH00_*
+		driver_chrsets[4] = ChrSet::CHR_DR_GH00;
 		heroine_chrsets[4] = ChrSet::CHR_DR_GH00; // (game code handles switching heroine_chrsets to USA variant, so we don't need to check RestoreJPClarissa here)
 
 		// Clarissa O2SP code (this is also patched by RestoreJPClarissa, so make sure both set it to same value...)
