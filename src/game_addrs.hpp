@@ -45,6 +45,36 @@ namespace GameAddr
 	// push ebp in HeartDisp_car_heart, where ebp holds the attached-heart
 	// animation angle - used for both Sinf (bob/squash) and mxRotateY (spin).
 	constexpr int HeartDisp_PulseAngle = 0x5B43A;
+
+	// Joining a host, and the LAN / online server lists the join paths pick it from
+	constexpr int Network_RecvFrom = 0x91A90;
+	constexpr int NetworkSockAddr_Init = 0x917A0;
+	constexpr int Sumo_JoinFromBrowseList = 0x30700;   // LAN browser, by list index
+	constexpr int Sumo_JoinByAddress = 0x35600;        // resolves a bdString
+	constexpr int Sumo_JoinFromServerList = 0x359F0;   // online list, by list index
+	constexpr int g_JoinHostIp = 0x3D689C;
+	constexpr int g_JoinHostPort = 0x3D6898;
+	constexpr int Sumo_AddServerListEntry = 0x33320;
+	constexpr int Sumo_AddServerListEntry_PublicAddr = 0x33420; // call bdCommonAddr::getPublicAddr, ecx = the bdCommonAddr
+	constexpr int BdCommonAddr_PublicPort = 0x18;
+	constexpr int g_ServerList = 0x3DBDB8;
+	constexpr int ServerListStride = 0x90;
+	constexpr int ServerListAddrOffset = 0x20;
+	constexpr int ServerListSlots = 25;
+	constexpr int g_ServerListCount = 0x259930;
+
+	// Sockets, sending and receiving, and how a received datagram is matched to a peer
+	constexpr int Network_SocketInit = 0x91990;
+	constexpr int Network_SendTo = 0x91B60;
+	constexpr int Network_RecvPort41455 = 0x90690;
+	constexpr int SumoNet_HandlePacket = 0x90030;
+	constexpr int SumoNet_DispatchClientOpcode = 0x115C30;
+	constexpr int SumoNet_DispatchHostOpcode = 0x116C10;
+	constexpr int SumoNet_FindPeerByAddr = 0x53EE0;
+	constexpr int SumoNet_AllocPeer = 0x53DF0;
+
+	// Picks which of the machine's addresses to tell other players about
+	constexpr int Network_GetInterfaceIP = 0x116DC0;
 }
 
 namespace Game
@@ -92,6 +122,67 @@ namespace Game
 	inline uint16_t* stage_info_timer = nullptr; // counts DispNextStageInfo calls since the sign naming the stage past a fork appeared
 
 	inline GameStage* stg_stage_num = nullptr;
+
+	// Ending cutscene selection, all read by request_ending_data when the ending
+	// state starts. ea_exec_sw is a switch the game itself never writes: non-zero
+	// makes request_ending_data skip choosing and keep whatever is in the rest.
+	inline int* ea_exec_sw = nullptr;
+	inline int* ea_scn_kind = nullptr;   // which cutscene, 0 to EndingSceneCount - 1
+	inline int* ea_stage = nullptr;      // backdrop and sky set, 0 to 9
+	inline int* ea_scn_char = nullptr;   // 1 is Jennifer (xmtset 0xCD), 3 Clarissa (0xCF), 0 both
+	inline uint8_t* ea_car_kind = nullptr;
+	inline int* ending_progress_code = nullptr;
+
+	// Bits of eObserverFlag. Setting OBS_GOAL is how CheckStageClear ends a race, and
+	// sends the game down its normal GOAL -> LIVEUPDATE -> ENDING chain.
+	inline int* observer_flag = nullptr;
+	static constexpr int OBS_GOAL = 4;
+
+	// One entry per event id. InitEventControl opens every entry whose field at 0xC is
+	// set as soon as the game starts, and nothing ever reopens them, so those are the
+	// engine's own events rather than any part of a race. Among them are ScnEnv, which
+	// puts the environment behind everything else, and Sprani, which runs the credits.
+	struct EventTableEntry
+	{
+		uint32_t unk_0;
+		uint32_t unk_4;
+		uint32_t unk_8;
+		uint32_t openAtStartup_C;
+		uint32_t funcId_10;
+		uint32_t data_14;
+	};
+	static_assert(sizeof(EventTableEntry) == 24);
+
+	inline EventTableEntry* event_table = nullptr;
+
+	// The front end's own shutdown, and what SumoFrontEnd_Dest calls on the way out to
+	// a race. Destroys the menu stack, hides the on-screen buttons, empties the sprani
+	// list and frees the front end's sprite sets. Its event is one of the handful that
+	// stay open for the life of the process, so this is the only way to stop it drawing.
+	inline void*(*SumoFrontEnd_singleton)() = nullptr;
+	inline void(__thiscall* SumoFrontEnd_Shutdown)(void* self) = nullptr;
+
+	// One byte per event. Bit 0 means the Init still has to run, bit 1 is what both
+	// EventControl and EventDisplay test before calling Ctrl or Disp, and bit 2 marks
+	// an event waiting for its Dest. Clearing all three makes an event inert without
+	// running any of its callbacks, which EventSuspend cannot do: it only sets bit 4,
+	// stopping Ctrl while leaving Disp running.
+	inline uint8_t* g_EventIsOpenFlag = nullptr;
+	static constexpr uint8_t EVENT_FLAG_LIVE = 0x07;
+
+	// The range EventDisplay itself sweeps every scene, so it is the range that has to
+	// be quiet before anything frees what those events draw.
+	static constexpr int EVENT_ID_MAX = 0x199;
+
+	// ModeControl consumes request_mode_flag at the top of a frame and runs the new
+	// mode's Init straight away.
+	inline GameState* request_mode = nullptr;
+	inline int* request_mode_flag = nullptr;
+
+	// Progress code for STATE_LIVEUPDATE. Its Ctrl submits the score and time in case
+	// 1, and case 3 just forwards to the ending, so starting at 3 skips the submit.
+	// That is what SumoLiveUpdate_Init does itself when nobody is signed in.
+	inline int* Sumo_LiveUpdate_progress = nullptr;
 
 	inline D3DXVECTOR2* screen_scale = nullptr;
 
@@ -169,7 +260,6 @@ namespace Game
 	inline float* hart_rot_f = nullptr;                    // 0x804384
 	// Particle sources, walked by ParticleEfc_Ctrl and nlParticleDraw.
 	inline NLPartSource* nl_part_src = nullptr;            // 0x8A8D18
-	inline uint8_t* g_EventIsOpenFlag = nullptr;  // 0x79FB48
 	inline mxCalcPoint_fn mxCalcPoint = nullptr;  // 0x40A7D0
 
 	inline fn_0args ReadIO = nullptr;
@@ -208,6 +298,8 @@ namespace Game
 	inline const char* SumoNet_OnlineUserName = nullptr;
 	inline sSumoNet_LobbyInfo* SumoNet_LobbyInfo = nullptr;
 	inline SumoNet_NetDriver** SumoNet_CurNetDriver = nullptr;
+	inline CommRaceCarTable* g_CommRaceCarTable = nullptr;
+	inline NetworkInterface* g_network_interfaces = nullptr;   // filled by SIO_GET_INTERFACE_LIST
 
 	// 2d sprite drawing
 	inline fn_1arg sprSetFontPriority = nullptr;
@@ -370,6 +462,22 @@ namespace Game
 
 		stg_stage_num = Module::exe_ptr<GameStage>(0x3D2E8C);
 
+		ea_exec_sw = Module::exe_ptr<int>(0x3D3A78);
+		ea_scn_kind = Module::exe_ptr<int>(0x238E98);
+		ea_stage = Module::exe_ptr<int>(0x238E9C);
+		ea_scn_char = Module::exe_ptr<int>(0x3D3A7C);
+		ea_car_kind = Module::exe_ptr<uint8_t>(0x3D3A80);
+		ending_progress_code = Module::exe_ptr<int>(0x3D3A74);
+
+		observer_flag = Module::exe_ptr<int>(0x3D39F0);
+		Sumo_LiveUpdate_progress = Module::exe_ptr<int>(0x436D14);
+		g_EventIsOpenFlag = Module::exe_ptr<uint8_t>(0x39FB48);
+		event_table = Module::exe_ptr<EventTableEntry>(0x199808);
+		SumoFrontEnd_singleton = Module::fn_ptr(0x35F0, SumoFrontEnd_singleton);
+		SumoFrontEnd_Shutdown = Module::fn_ptr(0x43C30, SumoFrontEnd_Shutdown);
+		request_mode = Module::exe_ptr<GameState>(0x38025C);
+		request_mode_flag = Module::exe_ptr<int>(0x380274);
+
 		screen_scale = Module::exe_ptr<D3DXVECTOR2>(0x340C94);
 
 		s_ImmDrawBuffer = Module::exe_ptr<DrawBuffer>(0x00464EF8);
@@ -405,7 +513,6 @@ namespace Game
 		connection_tbl = Module::exe_ptr<ConnectionEntry>(0x400AF8);
 		hart_rot_f = Module::exe_ptr<float>(0x404384);
 		nl_part_src = Module::exe_ptr<NLPartSource>(0x4A8D18);
-		g_EventIsOpenFlag = Module::exe_ptr<uint8_t>(0x39FB48);
 		mxCalcPoint = Module::fn_ptr<mxCalcPoint_fn>(0xA7D0);
 		CalcCharMatrixAddr = reinterpret_cast<uintptr_t>(Module::exe_ptr(GameAddr::CalcCharMatrix));
 
@@ -440,6 +547,8 @@ namespace Game
 		SumoNet_OnlineUserName = Module::exe_ptr<const char>(0x430C20);
 		SumoNet_LobbyInfo = Module::exe_ptr<sSumoNet_LobbyInfo>(0x25A7A4);
 		SumoNet_CurNetDriver = Module::exe_ptr<SumoNet_NetDriver*>(0x3D68AC);
+		g_CommRaceCarTable = Module::exe_ptr<CommRaceCarTable>(0x3DE418);
+		g_network_interfaces = Module::exe_ptr<NetworkInterface>(0x45AFB8);
 
 		sprSetFontPriority = Module::fn_ptr<fn_1arg>(0x2CCB0);
 		sprSetPrintFont = Module::fn_ptr<fn_1arg>(0x2CA60);

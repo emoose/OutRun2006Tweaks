@@ -1497,6 +1497,104 @@ struct sSumoNet_LobbyInfo
 };
 static_assert(sizeof(sSumoNet_LobbyInfo) == 0x24);
 
+struct NetworkSockAddr
+{
+	uint32_t ip_addr_0;
+	uint16_t port_4;
+	uint16_t node_id_6;
+	uint32_t lan_ip_8;
+};
+static_assert(sizeof(NetworkSockAddr) == 0xC);
+
+// One entry of the SIO_GET_INTERFACE_LIST output (Winsock's INTERFACE_INFO): flags,
+// then address, broadcast address and netmask as 24 byte sockaddr_gen
+struct NetworkInterface
+{
+	uint32_t flags_0;
+	uint16_t family_4;
+	uint16_t port_6;
+	uint32_t ip_8;              // first octet in the low byte
+	uint8_t  unk_C[0x1C - 0xC];
+	uint8_t  broadcast_1C[24];
+	uint8_t  netmask_34[24];
+};
+static_assert(sizeof(NetworkInterface) == 0x4C);
+
+struct cNetworkSend
+{
+	void*    bufferWrite_0; // pointer to Network_BufferWrite pointer
+	uint8_t* data_4;
+	int      send_len_8;
+	int      capacity_C;
+	int      data_offset_10;
+};
+static_assert(sizeof(cNetworkSend) == 0x14);
+
+struct cNetworkRecv
+{
+	uint8_t* data_0;
+	int      length_4;
+	int      capacity_8;
+	int      data_offset_C;
+	NetworkSockAddr from_sockaddr_10;
+};
+static_assert(sizeof(cNetworkRecv) == 0x1C);
+
+// One player on a node, as SumoNet_FillPlayerInfo fills it in from the profile
+struct SumoNet_PlayerInfo
+{
+	char     tag_0[24];
+	int      online_id_18;
+	int      online_id_1C;
+	int      field_20;
+	uint8_t  unk_24[4];
+	uint16_t word_28;
+	uint8_t  flag_2A;
+	uint8_t  flag_2B;
+	uint8_t  unk_2C[20];
+	float    rating_40;
+	float    completion_pct_44;
+	float    outrun_miles_48;
+	char     name_4C[20];
+	float    field_60;
+	int      field_64;
+	int      nationality_68;
+	int      player_char_6C;     // license character slot, 0 to 5
+	int      symbol_70;
+	int      car_kind_74;
+	int      car_color_78;
+	int      mission_7C;
+	uint8_t  unk_80[8];
+};
+static_assert(sizeof(SumoNet_PlayerInfo) == 0x88);
+
+// One remote or local node, from a fixed pool of 10
+struct SumoNet_Peer
+{
+	uint16_t     node_id_0;          // allocated by the host, always a multiple of 4
+	uint8_t      unk_2[6];
+	int          conn_state_8;       // 0 = unused, 3/4 = racing, 7 = dead
+	int          link_state_C;
+	uint8_t      flag_10;            // set when a datagram arrives from this peer
+	uint8_t      unk_11[3];
+	int          private_slots_14;
+	int          player_count_18;    // split-screen players sharing this node
+	uint8_t      unk_1C[4];
+	SumoNet_PlayerInfo players_20[4];
+	uint8_t      ready_flag_240;
+	uint8_t      unk_241[3];
+	NetworkSockAddr addr_244;
+	int          field_250;
+	int          since_recv_254;
+	int          field_258;
+	uint8_t      unk_25C[8];
+	uint16_t     wanted_nodes_264[4];
+	uint8_t      unk_26C[0x2C];
+	cNetworkSend send_298;
+	uint8_t      send_buffer_2AC[0x870 - 0x2AC];
+};
+static_assert(sizeof(SumoNet_Peer) == 0x870);
+
 struct SumoNet_NetDriver
 {
 	uint32_t vftable;
@@ -1504,9 +1602,30 @@ struct SumoNet_NetDriver
 	uint8_t is_in_lobby_5;
 	uint8_t unk_6;
 	uint8_t is_hosting_7;
-	uint8_t unk_8[0xC];
-	uint8_t is_hosting_14;
-	uint8_t unk_15[3];
+	uint8_t unk_8[4];
+	uint32_t service_list_C;
+	uint8_t unk_10[4];
+	int peer_count_14; // count of live entries in peers_18
+	SumoNet_Peer* peers_18[10];
+	uint16_t node_ids_40[10];
+	int node_count_54;
+	SumoNet_Peer* local_peer_58;
+	SumoNet_Peer* host_peer_5C;      // equals local_peer_58 when hosting
+	int race_slot_count_60;
+	uint8_t flag_64;
+	uint8_t unk_65[3];
+	int broadcast_seq_68[7];         // one per host broadcast slot, opcodes 0x00-0x06
+	uint8_t resync_request_84;
+	uint8_t unk_85;
+	uint16_t wanted_nodes_86[4];     // node ids seen in the roster with no peer record yet
+	uint8_t unk_8E[2];
+	int broadcast_interval_90;
+	int ticks_94;
+	int unchanged_count_98;
+	int last_peer_field8_9C;
+	int last_peer_state_A0;
+	int field_A4;
+	int timeout_ticks_A8;
 
 	inline bool is_driver_online()
 	{
@@ -1539,4 +1658,25 @@ struct SumoNet_NetDriver
 		return is_hosting() && is_driver_online();
 	}
 };
-static_assert(sizeof(SumoNet_NetDriver) == 0x18);
+static_assert(sizeof(SumoNet_NetDriver) == 0xAC);
+
+// One car in a versus race, in the order cars' car_id_10 indexes
+struct CommRaceCar
+{
+	SumoNet_Peer* peer_0;
+	int      node_id_4;
+	uint8_t  byte_8;
+	uint8_t  car_kind_9;
+	uint8_t  car_color_A;
+	char     tag_B[17];          // the player's tag, as in SumoNet_PlayerInfo
+	uint8_t  unk_1C[0x6C - 0x1C];
+};
+static_assert(sizeof(CommRaceCar) == 0x6C);
+
+struct CommRaceCarTable
+{
+	int      count_0;
+	CommRaceCar cars_4[8];
+	uint8_t  unk_364[0x378 - 0x364];
+};
+static_assert(sizeof(CommRaceCarTable) == 0x378);

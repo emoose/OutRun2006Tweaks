@@ -6,6 +6,7 @@
 #include "game_addrs.hpp"
 #include <random>
 #include <cmath>
+#include <cstring>
 #include "upnp.hpp"
 #include <WinSock2.h>
 #include <fstream>
@@ -34,6 +35,21 @@ namespace Settings
 		"Changes the \"Not Signed In\" text to also display number of OutRun miles." };
 	Setting<bool> AllowCharacterSelection{ "Misc", "AllowCharacterSelection", false,
 		"Allows character model to be changed on the Edit License screen. New licenses start on a random character." };
+#ifdef _DEBUG
+	Setting<bool> AllowMultipleInstances{ "Misc", "AllowMultipleInstances", false,
+		"Lets more than one copy of the game run at once. Give each copy its own NetworkPort." };
+	Setting<int> NetworkPort{ "Misc", "NetworkPort", 41455,
+		"UDP port the game listens on. Players without NetworkUseAdvertisedPort can only join a host on 41455.",
+		Range<int>{ 1024, 65534 } };
+	Setting<bool> NetworkUseAdvertisedPort{ "Misc", "NetworkUseAdvertisedPort", true,
+		"Joins a host on the port it announced, instead of always 41455. Lets hosts use a NetworkPort other than 41455." };
+	Setting<bool> NetworkTraceLog{ "Misc", "NetworkTraceLog", false,
+		"Logs every network send, receive and peer lookup, for diagnosing join problems. Very noisy." };
+	Setting<bool> NetworkFixLocalAddress{ "Misc", "NetworkFixLocalAddress", true,
+		"Stops the game telling other players to reach it on an unconnected network adapter (169.254.x.x)." };
+	Setting<std::string> NetworkLocalIP{ "Misc", "NetworkLocalIP", "",
+		"Forces the address other players are told to use, eg. 192.168.0.140. Leave empty to detect it." };
+#endif
 	Setting<bool> AllowMalePassengers{ "Misc", "AllowMalePassengers", false,
 		"Lets a guy ride along when a girl drives with AllowCharacterSelection. Guys use the girls' passenger animations." };
 	Setting<bool> RandomHighwayAnimSets{ "Misc", "RandomHighwayAnimSets", false,
@@ -318,6 +334,76 @@ class AllowCharacterSelection : public Hook
 		{ 3, 3, 4 },   // slot 5
 	};
 
+	// Other players' cars in versus races (LinkPlCar events, slots 9 up) are drawn by the
+	// traffic car code, whose drivers are low detail models: driver_model_tbl holds 5 LODs
+	// for each of the six characters, in driver table order. Each player already sends
+	// their character slot in SumoNet_PlayerInfo, but in online races (game_mode 4, set
+	// only by Sel_Finish_Init for a network lobby) DispOthcarBodyDriver always draws the
+	// first character. It does the same in game_mode 3, which is the attract demo.
+	static constexpr int GameModeOnlineRace = 4;
+	static constexpr int DriverKindForSlot[CharacterSlotCount] = { 0, 1, 2, 4, 3, 5 }; // as get_load_driver_chrset reorders it
+
+	static int remote_character(int carId)
+	{
+		CommRaceCarTable* table = Game::g_CommRaceCarTable;
+		if (carId < 0 || carId >= 8 || carId >= table->count_0)
+			return -1;
+
+		const CommRaceCar& car = table->cars_4[carId];
+		if (!car.peer_0)
+			return -1;
+
+		for (int p = 0; p < car.peer_0->player_count_18 && p < 4; p++)
+		{
+			const SumoNet_PlayerInfo& player = car.peer_0->players_20[p];
+			if (strncmp(player.tag_0, car.tag_B, sizeof(car.tag_B)) == 0)
+				return player.player_char_6C;
+		}
+		return -1;
+	}
+
+	static constexpr int LinkCarFirstEvent = 9;      // event 8 is the local car
+	static constexpr int DriverModelLodCount = 5;
+	inline static uint32_t* driver_model_tbl = nullptr;
+
+	static bool is_remote_player_car(EVWORK_CAR* car)
+	{
+		int count = Game::g_CommRaceCarTable->count_0;
+		for (int i = 0; i < count - 1; i++)
+			if (Game::event(LinkCarFirstEvent + i)->data<EVWORK_CAR>() == car)
+				return true;
+		return false;
+	}
+
+	// At 0x4AD866, the versus mode branch of DispOthcarBodyDriver: esi is the car, bl its
+	// LOD level and edx the first character's model for that LOD
+	inline static SafetyHookMid VsDriverModel_hook = {};
+	static void VsDriverModel_dest(SafetyHookContext& ctx)
+	{
+		auto* car = reinterpret_cast<EVWORK_CAR*>(ctx.esi);
+		if (*Game::game_mode != GameModeOnlineRace || !is_remote_player_car(car))
+			return;
+
+		int slot = remote_character(car->car_id_10);
+		if (slot < 0 || slot >= CharacterSlotCount)
+			return;
+
+		int lod = int8_t(ctx.ebx & 0xFF);
+		if (lod < 0 || lod >= DriverModelLodCount)
+			return;
+		ctx.edx = driver_model_tbl[DriverKindForSlot[slot] * DriverModelLodCount + lod];
+	}
+
+	// Characters 1 to 5 are in obj_driver_special (xmt 200), which CtrlGameFileLoad only
+	// loads when a stage has special traffic drivers. At 0x49BF21 eax holds that flag, and
+	// it's forced on in online races so the other players' drivers have models to draw.
+	inline static SafetyHookMid LoadSpecialDrivers_hook = {};
+	static void LoadSpecialDrivers_dest(SafetyHookContext& ctx)
+	{
+		if (*Game::game_mode == GameModeOnlineRace)
+			ctx.eax = 1;
+	}
+
 	inline static SafetyHookMid NewLicense_hook = {};
 	inline static SafetyHookMid NewLicense2_hook = {};
 	static void NewLicense_dest(SafetyHookContext& ctx)
@@ -362,6 +448,13 @@ public:
 		constexpr int NewLicense2_DefaultNameSet_Addr = 0xE2C61;
 		NewLicense_hook = safetyhook::create_mid(Module::exe_ptr(NewLicense_DefaultNameSet_Addr), NewLicense_dest);
 		NewLicense2_hook = safetyhook::create_mid(Module::exe_ptr(NewLicense2_DefaultNameSet_Addr), NewLicense_dest);
+
+		driver_model_tbl = Module::exe_ptr<uint32_t>(0x1C460C);
+		constexpr int DispOthcarBodyDriver_VsModel_Addr = 0xAD866;
+		VsDriverModel_hook = safetyhook::create_mid(Module::exe_ptr(DispOthcarBodyDriver_VsModel_Addr), VsDriverModel_dest);
+
+		constexpr int CtrlGameFileLoad_SpecialDriversCheck_Addr = 0x9BF21;
+		LoadSpecialDrivers_hook = safetyhook::create_mid(Module::exe_ptr(CtrlGameFileLoad_SpecialDriversCheck_Addr), LoadSpecialDrivers_dest);
 
 		if (!Settings::AllowMalePassengers)
 		{
@@ -767,6 +860,758 @@ public:
 	static FixDriverMotionRetarget instance;
 };
 FixDriverMotionRetarget FixDriverMotionRetarget::instance;
+
+// Network debugging: running several copies on one PC and tracing join traffic
+#ifdef _DEBUG
+class AllowMultipleInstances : public Hook
+{
+public:
+	std::string_view description() override
+	{
+		return "AllowMultipleInstances";
+	}
+
+	bool validate() override
+	{
+		return Settings::AllowMultipleInstances;
+	}
+
+	void declare_settings() override
+	{
+		Settings::AllowMultipleInstances.needs_restart();
+	}
+
+	bool apply() override
+	{
+		// WinMain quits when its named mutex already exists (ERROR_ALREADY_EXISTS),
+		// this makes that jnz unconditional
+		constexpr int WinMain_MutexExistsCheck_Addr = 0x180BD;
+		Memory::VP::Patch(Module::exe_ptr(WinMain_MutexExistsCheck_Addr), { uint8_t(0xEB) });
+		return true;
+	}
+
+	static AllowMultipleInstances instance;
+};
+AllowMultipleInstances AllowMultipleInstances::instance;
+
+// The game binds a game socket on 41455 and a broadcast socket on 41456, and also
+// records 41455 as its own port in the local peer it sets up for hosting. A copy
+// using another port has to record that one too, or a reply from a host on the same
+// PC matches the local peer first and gets dropped as its own packet.
+//
+// LAN discovery broadcasts to 41456, and unmodified players always join on 41455.
+class NetworkPort : public Hook
+{
+	static constexpr int SocketInit_BroadcastPort_Addr = 0x91A05;
+	static constexpr int SocketInit_GamePort_Addr = 0x91A16;
+	static constexpr int CreateServer_LocalPortOnline_Addr = 0x54EDE;
+	static constexpr int CreateServer_LocalPortLan_Addr = 0x54F5A;
+
+public:
+	std::string_view description() override
+	{
+		return "NetworkPort";
+	}
+
+	bool validate() override
+	{
+		return Settings::NetworkPort != 41455;
+	}
+
+	void declare_settings() override
+	{
+		Settings::NetworkPort.needs_restart();
+	}
+
+	bool apply() override
+	{
+		const uint32_t port = uint32_t(Settings::NetworkPort.get());
+
+		Memory::VP::Patch(Module::exe_ptr<uint32_t>(SocketInit_GamePort_Addr), port);
+		Memory::VP::Patch(Module::exe_ptr<uint32_t>(SocketInit_BroadcastPort_Addr), port + 1);
+		Memory::VP::Patch(Module::exe_ptr<uint32_t>(CreateServer_LocalPortOnline_Addr), port);
+		Memory::VP::Patch(Module::exe_ptr<uint32_t>(CreateServer_LocalPortLan_Addr), port);
+
+		spdlog::info("NetworkPort: binding {} and {}", port, port + 1);
+		return true;
+	}
+
+	static NetworkPort instance;
+};
+NetworkPort NetworkPort::instance;
+
+// Connecting to a host on whatever port it actually listens on.
+//
+// A host announces its real address, and the game throws the port away twice
+// over. On a LAN the 0x1B reply carries the host's whole address, and the
+// browser keeps only the address the reply arrived from. Online the list is
+// built from a bdAddr, which carries a port, and only the address is read out.
+// All four places that later decide where to connect then write 41455 back in.
+//
+// That is why a host has to be reachable on exactly 41455, so port forwarding
+// has to name that one port and two people behind one router cannot both host.
+//
+// Ports are remembered against the host's address rather than its position in
+// the list, because the three join paths find their host differently: the LAN
+// browser has a list index, the online list has its own, and the third resolves
+// a bdString. All three end up writing the same pair of globals, so correcting
+// those after the fact covers every one.
+//
+// Nothing changes against an unmodified host: it announces 41455, so that is
+// what gets remembered and used.
+namespace HostPort
+{
+	constexpr uint16_t Default = 41455;
+
+	// The LAN browser holds 25 entries and the online list reuses the same
+	// array, so this only has to outlast one browse.
+	constexpr int Slots = 32;
+
+	struct Entry
+	{
+		uint32_t ip;
+		uint16_t port;
+	};
+	static Entry Known[Slots] = {};
+	static int Next = 0;
+
+	// Only a port that is new or has changed is worth a line: a browse repeats
+	// the same replies for as long as it is open. Naming where it came from
+	// separates a LAN reply that was never parsed from an online list entry that
+	// never carried a port.
+	static void Remember(uint32_t ip, uint16_t port, const char* source)
+	{
+		if (!ip)
+			return;
+
+		for (Entry& e : Known)
+		{
+			if (e.ip == ip)
+			{
+				if (e.port != port)
+					spdlog::info("NetworkAdvertisedPort: {}.{}.{}.{} moved to port {} from {} ({})",
+						ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, ip >> 24,
+						port, e.port, source);
+
+				e.port = port;
+				return;
+			}
+		}
+
+		if (port != Default)
+			spdlog::info("NetworkAdvertisedPort: {}.{}.{}.{} announced port {} ({})",
+				ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, ip >> 24, port, source);
+
+		Known[Next] = { ip, port };
+		Next = (Next + 1) % Slots;
+	}
+
+	static uint16_t Lookup(uint32_t ip)
+	{
+		for (const Entry& e : Known)
+			if (e.ip == ip && e.port)
+				return e.port;
+
+		return Default;
+	}
+};
+
+class NetworkAdvertisedPort : public Hook
+{
+	static uint32_t* HostIp()   { return Module::exe_ptr<uint32_t>(GameAddr::g_JoinHostIp); }
+	static uint32_t* HostPort() { return Module::exe_ptr<uint32_t>(GameAddr::g_JoinHostPort); }
+
+	// Whatever the join path just decided, point it at the port that host said
+	// it was listening on.
+	static void CorrectChosenHost()
+	{
+		const uint16_t port = HostPort::Lookup(*HostIp());
+		if (*HostPort() != port)
+		{
+			spdlog::info("NetworkAdvertisedPort: host {:#x} is on port {}, not {}",
+				*HostIp(), port, *HostPort());
+			*HostPort() = port;
+		}
+	}
+
+	// The online list is built from a bdCommonAddr that carries the announced
+	// port, and only the address is ever read out of it. Catch it in passing,
+	// then pair it with whatever address the entry ends up holding.
+	inline static uint16_t PendingPort = 0;
+
+	static void AddEntry_PublicAddr_dest(SafetyHookContext& ctx)
+	{
+		PendingPort = 0;
+		if (ctx.ecx)
+			PendingPort = *reinterpret_cast<uint16_t*>(ctx.ecx + GameAddr::BdCommonAddr_PublicPort);
+	}
+
+	inline static SafetyHookMid AddEntry_PublicAddr_hook = {};
+	inline static SafetyHookInline AddEntry_hook = {};
+
+	static char __fastcall AddEntry_dest(char* self, void* unused)
+	{
+		uint32_t* count = Module::exe_ptr<uint32_t>(GameAddr::g_ServerListCount);
+		const uint32_t before = *count;
+
+		PendingPort = 0;
+		const char result = AddEntry_hook.thiscall<char>(self);
+
+		// Read the address back out of the entry itself, so the key always
+		// matches the one the join paths will look up.
+		if (PendingPort && *count > before)
+		{
+			const uint8_t* entry = Module::exe_ptr<uint8_t>(GameAddr::g_ServerList)
+				+ GameAddr::ServerListStride * (*count - 1);
+			uint32_t ip = 0;
+			std::memcpy(&ip, entry + GameAddr::ServerListAddrOffset, sizeof(ip));
+			HostPort::Remember(ip, PendingPort, "server list");
+		}
+
+		return result;
+	}
+
+	// Network_SendTo sends to a peer behind the same public address on its LAN address,
+	// at port 41455 rather than the port recorded for it. Two copies on one PC share
+	// every address, so a host replying to the other copy sends to itself. For a peer on
+	// this same machine its recorded port is used instead; peers on other machines
+	// behind the same router keep 41455, as the port recorded for them can be the
+	// router's mapping.
+	static constexpr int Network_SendTo_PushLanPort_Call = 0x91BD7; // call htons, 41455 pushed, edi = destination
+
+	inline static SafetyHookMid SendToLanPort_hook = {};
+	static void SendToLanPort_dest(SafetyHookContext& ctx)
+	{
+		auto* dest = reinterpret_cast<NetworkSockAddr*>(ctx.edi);
+		auto* pushedPort = reinterpret_cast<uint32_t*>(ctx.esp);
+		if (!dest || *pushedPort != HostPort::Default || !dest->lan_ip_8 || !dest->port_4 || dest->port_4 == HostPort::Default)
+			return;
+
+		SumoNet_NetDriver* driver = *Game::SumoNet_CurNetDriver;
+		SumoNet_Peer* localPeer = driver ? driver->local_peer_58 : nullptr;
+		if (localPeer && localPeer->addr_244.lan_ip_8 == dest->lan_ip_8)
+		{
+			static int logged = 0;
+			if (logged++ < 4)
+				spdlog::info("NetworkAdvertisedPort: peer on this PC, sending to port {} instead of 41455", dest->port_4);
+			*pushedPort = dest->port_4;
+		}
+	}
+
+	inline static SafetyHookInline RecvFrom_hook = {};
+	inline static SafetyHookInline BrowseSelect_hook = {};
+	inline static SafetyHookInline JoinByAddress_hook = {};
+	inline static SafetyHookInline ListSelect_hook = {};
+	inline static SafetyHookInline SockAddrInit_hook = {};
+
+	// A LAN reply carries [len][0x1B][u32 ip][u16 port][u32 lan ip]..., and the
+	// browser files it under the address it arrived from, so remember the port
+	// under the same one.
+	static char __fastcall RecvFrom_dest(cNetworkRecv* self, void* unused, int socketIndex,
+		NetworkSockAddr* from, int a4)
+	{
+		const char got = RecvFrom_hook.thiscall<char>(self, socketIndex, from, a4);
+
+		if (got && from && self && self->data_0 && self->length_4 >= 9 && self->data_0[2] == 0x1B)
+		{
+			uint16_t advertised = 0;
+			std::memcpy(&advertised, &self->data_0[7], sizeof(advertised));
+			if (advertised)
+				HostPort::Remember(from->ip_addr_0, advertised, "LAN reply");
+		}
+
+		return got;
+	}
+
+	static int __stdcall BrowseSelect_dest(int index, int a2)
+	{
+		const int result = BrowseSelect_hook.stdcall<int>(index, a2);
+		CorrectChosenHost();
+
+		return result;
+	}
+
+	static void __fastcall JoinByAddress_dest(int self, void* unused)
+	{
+		JoinByAddress_hook.thiscall<void>(self);
+		CorrectChosenHost();
+	}
+
+	static void __fastcall ListSelect_dest(uint32_t* self, void* unused)
+	{
+		ListSelect_hook.thiscall<void>(self);
+		CorrectChosenHost();
+	}
+
+	// The reachability probe builds its destination straight from an entry's
+	// address field rather than the globals above, so catch that one by the
+	// pointer it is handed. Restricting it to pointers inside the list keeps
+	// every other caller of this untouched.
+	static char __fastcall SockAddrInit_dest(NetworkSockAddr* self, void* unused,
+		uint32_t* addr, int16_t port, int16_t nodeId, uint32_t* lanIp)
+	{
+		if (port == int16_t(HostPort::Default) && addr)
+		{
+			const uintptr_t base = uintptr_t(Module::exe_ptr<uint8_t>(GameAddr::g_ServerList))
+				+ GameAddr::ServerListAddrOffset;
+			const uintptr_t here = uintptr_t(addr);
+
+			if (here >= base && here < base + GameAddr::ServerListSlots * GameAddr::ServerListStride &&
+				((here - base) % GameAddr::ServerListStride) == 0)
+			{
+				port = int16_t(HostPort::Lookup(*addr));
+			}
+		}
+
+		return SockAddrInit_hook.thiscall<char>(self, addr, port, nodeId, lanIp);
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "NetworkAdvertisedPort";
+	}
+
+	bool validate() override
+	{
+		return Settings::NetworkUseAdvertisedPort;
+	}
+
+	void declare_settings() override
+	{
+		Settings::NetworkUseAdvertisedPort.needs_restart();
+	}
+
+	bool apply() override
+	{
+		RecvFrom_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Network_RecvFrom), RecvFrom_dest);
+		BrowseSelect_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Sumo_JoinFromBrowseList), BrowseSelect_dest);
+		JoinByAddress_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Sumo_JoinByAddress), JoinByAddress_dest);
+		ListSelect_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Sumo_JoinFromServerList), ListSelect_dest);
+		SockAddrInit_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::NetworkSockAddr_Init), SockAddrInit_dest);
+		AddEntry_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Sumo_AddServerListEntry), AddEntry_dest);
+		AddEntry_PublicAddr_hook = safetyhook::create_mid(
+			Module::exe_ptr(GameAddr::Sumo_AddServerListEntry_PublicAddr), AddEntry_PublicAddr_dest);
+		SendToLanPort_hook = safetyhook::create_mid(
+			Module::exe_ptr(Network_SendTo_PushLanPort_Call), SendToLanPort_dest);
+
+		return !!RecvFrom_hook && !!BrowseSelect_hook && !!JoinByAddress_hook
+			&& !!ListSelect_hook && !!SockAddrInit_hook && !!AddEntry_hook
+			&& !!AddEntry_PublicAddr_hook;
+	}
+
+	static NetworkAdvertisedPort instance;
+};
+NetworkAdvertisedPort NetworkAdvertisedPort::instance;
+
+// Tracing, for working out where join traffic actually goes.
+//
+// Logs the four points that decide whether a join completes: which ports got
+// bound, where each datagram is addressed, whether an arriving datagram is
+// recognised as an existing peer, and every peer allocation. A client that is
+// never recognised gets a fresh peer per retry, which is what filling every
+// lobby slot from one connection looks like.
+class NetworkTraceLog : public Hook
+{
+	static std::string Addr(const NetworkSockAddr& a)
+	{
+		const uint32_t ip = a.ip_addr_0;
+		return fmt::format("{}.{}.{}.{}:{} (node {:#06x})",
+			ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF,
+			a.port_4, a.node_id_6);
+	}
+
+	// A datagram carries several messages and a length table written backwards
+	// from its tail, so the opcode byte alone describes only the first of them.
+	// The leading bytes are enough to unpick the rest by hand afterwards.
+	static std::string Hex(const uint8_t* data, int len)
+	{
+		constexpr int Most = 12;
+
+		std::string out;
+		for (int i = 0; i < len && i < Most; i++)
+			out += fmt::format("{}{:02x}", i ? " " : "", data[i]);
+
+		if (len > Most)
+			out += " ...";
+
+		return out;
+	}
+
+	inline static SafetyHookInline SocketInit_hook = {};
+	inline static SafetyHookInline SendTo_hook = {};
+	inline static SafetyHookInline FindPeerByAddr_hook = {};
+	inline static SafetyHookInline AllocPeer_hook = {};
+
+	static int __cdecl SocketInit_dest(int isBroadcastSocket)
+	{
+		const int existing = SocketInit_hook.ccall<int>(isBroadcastSocket);
+
+		// Only interesting the first time each socket is created; afterwards
+		// this returns the cached handle every send and receive.
+		static int reported[2] = { -1, -1 };
+		const int slot = isBroadcastSocket ? 1 : 0;
+		if (existing != -1 && reported[slot] != existing)
+		{
+			reported[slot] = existing;
+			spdlog::info("[net] socket {} opened, handle {}", slot, existing);
+		}
+
+		return existing;
+	}
+
+	static bool __fastcall SendTo_dest(cNetworkSend* self, void* unused, NetworkSockAddr* dest, char broadcast, int a4)
+	{
+		const uint8_t op = (self && self->data_4 && self->send_len_8 > 2) ? self->data_4[2] : 0xFF;
+
+		const bool sent = SendTo_hook.thiscall<bool>(self, dest, broadcast, a4);
+
+		// A false result means sendto wrote fewer bytes than asked, or failed
+		// outright, which is the difference between a packet that never arrived
+		// and one that was never really sent.
+		const std::string bytes = (self && self->data_4) ? Hex(self->data_4, self->send_len_8) : "";
+
+		if (dest)
+			spdlog::info("[net] send op {:#04x} len {} -> {}  [{}]{}", op, self->send_len_8,
+				Addr(*dest), bytes,
+				sent ? "" : fmt::format("  FAILED (err {})", GetLastError()));
+		else
+			spdlog::info("[net] send op {:#04x} len {} -> broadcast  [{}]{}", op, self->send_len_8,
+				bytes, sent ? "" : fmt::format("  FAILED (err {})", GetLastError()));
+
+		return sent;
+	}
+
+	inline static SafetyHookInline RecvFrom_hook = {};
+	inline static SafetyHookInline RecvPump_hook = {};
+	inline static SafetyHookInline HandlePacket_hook = {};
+
+	static char __fastcall RecvFrom_dest(cNetworkRecv* self, void* unused, int socketIndex,
+		NetworkSockAddr* from, int a4)
+	{
+		const char got = RecvFrom_hook.thiscall<char>(self, socketIndex, from, a4);
+
+		// Called every frame whether anything arrived or not.
+		if (got && self && self->data_0)
+			spdlog::info("[net] recv op {:#04x} len {} on socket {} <- {}  [{}]",
+				self->length_4 > 2 ? self->data_0[2] : 0xFF, self->length_4,
+				socketIndex ? 1 : 0, from ? Addr(*from) : "?",
+				Hex(self->data_0, self->length_4));
+
+		return got;
+	}
+
+	static int __fastcall RecvPump_dest(void* self, void* unused, int discard)
+	{
+		// Non-zero drains the socket and throws everything away, so nothing
+		// received while it is set will ever reach a handler.
+		static int lastMode = -1;
+		if (discard != lastMode)
+		{
+			lastMode = discard;
+			spdlog::warn("[net] receive pump now {}", discard ? "DISCARDING" : "dispatching");
+		}
+
+		return RecvPump_hook.thiscall<int>(self, discard);
+	}
+
+	// Ends in "retn 8", so it clears its own arguments despite being listed as
+	// cdecl. A cdecl replacement leaves them behind and unwinds the caller onto
+	// the wrong return address.
+	static int __stdcall HandlePacket_dest(cNetworkRecv* recv, SumoNet_Peer* peer)
+	{
+		const int result = HandlePacket_hook.stdcall<int>(recv, peer);
+
+		spdlog::info("[net] dispatch op {:#04x} peer {} -> {}",
+			(recv && recv->data_0 && recv->length_4 > 2) ? recv->data_0[2] : 0xFF,
+			peer ? "known" : "none", result ? "handled" : "REJECTED");
+
+		return result;
+	}
+
+	inline static SafetyHookInline DispatchClient_hook = {};
+	inline static SafetyHookInline DispatchHost_hook = {};
+
+	// SumoNet_HandlePacket is reached once per datagram and loops over the
+	// messages inside it, so these are the only places every message is visible
+	// one at a time. Which of the two runs also says whether this copy took the
+	// datagram as a host or as a client, which is not otherwise in the log.
+	static char __cdecl DispatchClient_dest(int opcode, cNetworkRecv* msg)
+	{
+		const char result = DispatchClient_hook.ccall<char>(opcode, msg);
+
+		spdlog::info("[net] client op {:#04x} len {} -> {}", opcode,
+			msg ? msg->length_4 : -1, result ? "handled" : "REJECTED");
+
+		return result;
+	}
+
+	static char __cdecl DispatchHost_dest(int opcode, cNetworkRecv* msg, SumoNet_Peer* peer, int fromAddr)
+	{
+		const char result = DispatchHost_hook.ccall<char>(opcode, msg, peer, fromAddr);
+
+		spdlog::info("[net] host op {:#04x} len {} from node {:#06x} -> {}", opcode,
+			msg ? msg->length_4 : -1, peer ? peer->node_id_0 : 0xFFFF,
+			result ? "handled" : "REJECTED");
+
+		return result;
+	}
+
+	static SumoNet_Peer* __fastcall FindPeerByAddr_dest(SumoNet_NetDriver* driver, void* unused, NetworkSockAddr* from)
+	{
+		SumoNet_Peer* found = FindPeerByAddr_hook.thiscall<SumoNet_Peer*>(driver, from);
+
+		if (!found && from)
+		{
+			// Every miss here on a datagram that is not a first contact means
+			// another peer is about to be allocated for a node already known.
+			spdlog::warn("[net] no peer for {} ({} known)", Addr(*from),
+				driver ? driver->peer_count_14 : -1);
+
+			for (int i = 0; driver && i < driver->peer_count_14; i++)
+				if (driver->peers_18[i])
+					spdlog::warn("[net]   known peer {} at {}", i, Addr(driver->peers_18[i]->addr_244));
+		}
+
+		return found;
+	}
+
+	static SumoNet_Peer* __fastcall AllocPeer_dest(SumoNet_NetDriver* driver, void* unused)
+	{
+		SumoNet_Peer* peer = AllocPeer_hook.thiscall<SumoNet_Peer*>(driver);
+
+		spdlog::warn("[net] allocated peer {:p}, now {} peers", fmt::ptr(peer),
+			driver ? driver->peer_count_14 : -1);
+
+		return peer;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "NetworkTraceLog";
+	}
+
+	bool validate() override
+	{
+		return Settings::NetworkTraceLog;
+	}
+
+	void declare_settings() override
+	{
+		Settings::NetworkTraceLog.needs_restart();
+	}
+
+	bool apply() override
+	{
+		SocketInit_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Network_SocketInit), SocketInit_dest);
+		SendTo_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Network_SendTo), SendTo_dest);
+		FindPeerByAddr_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::SumoNet_FindPeerByAddr), FindPeerByAddr_dest);
+		AllocPeer_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::SumoNet_AllocPeer), AllocPeer_dest);
+		RecvFrom_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Network_RecvFrom), RecvFrom_dest);
+		RecvPump_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Network_RecvPort41455), RecvPump_dest);
+		HandlePacket_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::SumoNet_HandlePacket), HandlePacket_dest);
+		DispatchClient_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::SumoNet_DispatchClientOpcode), DispatchClient_dest);
+		DispatchHost_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::SumoNet_DispatchHostOpcode), DispatchHost_dest);
+
+		return !!SocketInit_hook && !!SendTo_hook && !!FindPeerByAddr_hook && !!AllocPeer_hook
+			&& !!RecvFrom_hook && !!RecvPump_hook && !!HandlePacket_hook
+			&& !!DispatchClient_hook && !!DispatchHost_hook;
+	}
+
+	static NetworkTraceLog instance;
+};
+NetworkTraceLog NetworkTraceLog::instance;
+
+// The address the game tells other players to reach it on.
+//
+// Network_GetInterfaceIP walks the machine's addresses and takes the first that
+// is not 10.x, not 192.168.x and not 127.x, preferring a public address over a
+// LAN one. An adapter that never got a DHCP lease sits on 169.254.x.x, which
+// none of those tests exclude, so it gets chosen ahead of the real LAN address.
+//
+// Everyone then receives an address that routes nowhere. Discovery still works,
+// because replies to a broadcast go back to the address the probe arrived from,
+// but joining does not: the host stores the advertised address, answers into
+// nothing, and fails to recognise the client's next attempt, so it allocates a
+// fresh peer per retry until the lobby is full of dead entries.
+//
+// Same order of preference, with link-local and loopback excluded from both
+// passes. NetworkLocalIP overrides the choice outright.
+class NetworkLocalAddress : public Hook
+{
+	static bool IsLoopback(uint32_t ip) { return (ip & 0xFF) == 127; }
+	static bool IsLinkLocal(uint32_t ip) { return (ip & 0xFFFF) == 0xFEA9; }   // 169.254
+	static bool IsPrivate(uint32_t ip)
+	{
+		return (ip & 0xFF) == 10                       // 10.0.0.0/8
+			|| (ip & 0xFFFF) == 0xA8C0                 // 192.168.0.0/16
+			|| ((ip & 0xFF) == 172 && ((ip >> 8) & 0xF0) == 16); // 172.16.0.0/12
+	}
+
+	static bool IsUsable(uint32_t ip)
+	{
+		return ip != 0 && !IsLoopback(ip) && !IsLinkLocal(ip);
+	}
+
+	// Addresses are held with the first octet in the low byte, matching the
+	// order they arrive in from the interface list.
+	static bool ParseDottedQuad(const std::string& text, uint32_t& out)
+	{
+		uint32_t octets[4] = {};
+		int octet = 0;
+		int digits = 0;
+
+		for (char c : text)
+		{
+			if (c >= '0' && c <= '9')
+			{
+				octets[octet] = (octets[octet] * 10) + uint32_t(c - '0');
+				if (octets[octet] > 255 || ++digits > 3)
+					return false;
+			}
+			else if (c == '.')
+			{
+				if (!digits || ++octet > 3)
+					return false;
+				digits = 0;
+			}
+			else
+			{
+				return false;
+			}
+		}
+
+		if (octet != 3 || !digits)
+			return false;
+
+		out = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24);
+		return true;
+	}
+
+	static std::string Dotted(uint32_t ip)
+	{
+		return fmt::format("{}.{}.{}.{}", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, ip >> 24);
+	}
+
+	// Runs once when networking starts, and again if it is torn down and brought
+	// back up, so only a change is worth a line. Which address it settles on
+	// decides whether anyone can join at all, and a machine with a VPN, a
+	// virtual adapter or a stale DHCP lease has several to choose between.
+	static uint32_t Chose(uint32_t ip, const char* why)
+	{
+		static uint32_t reported = 0;
+		if (ip != reported)
+		{
+			reported = ip;
+			spdlog::info("NetworkLocalAddress: telling other players to use {} ({})",
+				Dotted(ip), why);
+		}
+
+		return ip;
+	}
+
+	inline static SafetyHookInline GetInterfaceIP_hook = {};
+
+	static uint32_t __fastcall GetInterfaceIP_dest(int* count, void* unused)
+	{
+		const std::string& forcedText = Settings::NetworkLocalIP.get();
+		if (!forcedText.empty())
+		{
+			uint32_t forced = 0;
+			if (ParseDottedQuad(forcedText, forced))
+				return Chose(forced, "set by NetworkLocalIP");
+
+			spdlog::warn("NetworkLocalIP: '{}' is not an address, detecting instead", forcedText);
+		}
+
+		const int found = count ? *count : 0;
+		const NetworkInterface* interfaces = Game::g_network_interfaces;
+
+		uint32_t firstUsable = 0;
+		int skipped = 0;
+
+		for (int i = 0; i < found; i++)
+		{
+			const uint32_t ip = interfaces[i].ip_8;
+
+			if (!IsUsable(ip))
+			{
+				skipped++;
+				continue;
+			}
+
+			if (!IsPrivate(ip))
+				return Chose(ip, "public address");
+
+			if (!firstUsable)
+				firstUsable = ip;
+		}
+
+		if (firstUsable)
+			return Chose(firstUsable, skipped ? "LAN address, ignoring a loopback or link-local one"
+				: "LAN address, no public one");
+
+		// Nothing usable found; leave the original to make the same choice it
+		// always did rather than hand back an address of zero.
+		const uint32_t fallback = GetInterfaceIP_hook.thiscall<uint32_t>(count);
+
+		static bool warned = false;
+		if (!warned)
+		{
+			warned = true;
+			spdlog::warn("NetworkLocalAddress: none of the machine's {} address(es) are usable, "
+				"leaving the game to pick {}. Set NetworkLocalIP if nobody can join.",
+				found, Dotted(fallback));
+		}
+
+		return fallback;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "NetworkLocalAddress";
+	}
+
+	bool validate() override
+	{
+		return Settings::NetworkFixLocalAddress;
+	}
+
+	void declare_settings() override
+	{
+		Settings::NetworkFixLocalAddress.needs_restart();
+		Settings::NetworkLocalIP.needs_restart();
+	}
+
+	bool apply() override
+	{
+		GetInterfaceIP_hook = safetyhook::create_inline(
+			Module::exe_ptr(GameAddr::Network_GetInterfaceIP), GetInterfaceIP_dest);
+
+		return !!GetInterfaceIP_hook;
+	}
+
+	static NetworkLocalAddress instance;
+};
+NetworkLocalAddress NetworkLocalAddress::instance;
+#endif
 
 class DefaultManualTransmission : public Hook
 {
