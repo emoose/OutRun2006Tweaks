@@ -515,6 +515,11 @@ public:
 		addSwitchBinding(SwitchId::X, SDL_SCANCODE_F1);
 		addSwitchBinding(SwitchId::Y, SDL_SCANCODE_F2);
 
+		// Switching car class / reverse course in C2C menus needs Acceleration input
+		// On controller it shows RT as the button which we map to accel normally, but 
+		// PC buttons show TAB, so we'll also bind TAB to accel here.
+		addVolumeBinding(ADChannel::Acceleration, SDL_SCANCODE_TAB);
+
 		// Gamepad
 		addVolumeBinding(ADChannel::Steering, SDL_GAMEPAD_AXIS_LEFTX);
 		addVolumeBinding(ADChannel::Steering, SDL_GAMEPAD_BUTTON_DPAD_LEFT, true);
