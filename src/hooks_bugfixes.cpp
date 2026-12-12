@@ -149,8 +149,77 @@ public:
 };
 FixParticleRendering FixParticleRendering::instance;
 																							
+// Materials with the M_MA_DOUBLESIDE_LIGHTING attribute (cutscene characters, some stage
+// models) take their lighting from the VSULT_TWOSIDE_* fragments of the VsUnit_Lighting
+// table. The arcade lights both faces of these and lets the hardware pick per triangle:
+// the front colour uses the normal as is, the back colour the negated normal. The game's
+// vertex shaders are vs_2_0, which has no back colour output, and its TWOSIDE fragments
+// hold only the back face half, so every face is lit as if seen from behind.
+//
+// The replacements pick the side in the vertex shader instead: the normal is turned to
+// face the camera, then lit with the arcade's front face code. A vertex whose normal
+// points away from the camera belongs to a face seen from behind, so this matches the
+// arcade everywhere but on triangles that straddle a silhouette.
 class FixIncorrectShading : public Hook
 {
+	// Both run after the VsUnit_Position fragments, which leave the object space position
+	// in r11 and normal in r10, and the VsUnit_Diffuse ones, which leave the material
+	// colours in r8 and r9. r4 holds the normal turned to face the camera: no later
+	// fragment reads r4, and r10 stays untouched for the texture coordinate fragments.
+	// c0 is (0, 0, 0, 1), c17 the eye position and c37 the light direction.
+	static constexpr uint32_t TwoSideLambert[] = {
+		0xFFFE0101,                                                  // vs_1_1
+		0x00000002, 0x800F0000, 0x80E4000B, 0xA1E40011,              // add r0, r11, -c17
+		0x00000008, 0x80010004, 0x80E4000A, 0x80E40000,              // dp3 r4.x, r10, r0
+		0x0000000C, 0x80010004, 0x80000004, 0xA0000000,              // slt r4.x, r4.x, c0.x
+		0x00000002, 0x80010004, 0x80000004, 0x80000004,              // add r4.x, r4.x, r4.x
+		0x00000002, 0x80010004, 0x80000004, 0xA1FF0000,              // add r4.x, r4.x, -c0.w
+		0x00000005, 0x80070004, 0x80E4000A, 0x80000004,              // mul r4.xyz, r10, r4.x
+		0x00000008, 0x80010005, 0x81E40004, 0xA0E40025,              // dp3 r5.x, -r4, c37
+		0x00000005, 0x800F0002, 0x80E40009, 0xA0E40015,              // mul r2, r9, c21
+		0x0000000B, 0x800F0000, 0x80000005, 0xA0E40000,              // max r0, r5.x, c0
+		0x00000005, 0x800F0001, 0x80000005, 0xA0E4001A,              // mul r1, r5.x, c26
+		0x00000002, 0x800F0001, 0x80E40001, 0xA0E4001B,              // add r1, r1, c27
+		0x00000004, 0x800F0001, 0x80E40001, 0x80E40008, 0xA0E40014,  // mad r1, r1, r8, c20
+		0x00000005, 0x800F0001, 0x80E40001, 0xA0E40010,              // mul r1, r1, c16
+		0x00000004, 0xD00F0000, 0x80E40000, 0x80E40002, 0x80E40001,  // mad oD0, r0, r2, r1
+		0x00000001, 0xD00F0001, 0xA0000000,                          // mov oD1, c0.x
+		0x0000FFFF,                                                  // end
+	};
+
+	static constexpr uint32_t TwoSideSpecular[] = {
+		0xFFFE0101,                                                  // vs_1_1
+		0x00000002, 0x800F0000, 0x80E4000B, 0xA1E40011,              // add r0, r11, -c17
+		0x00000008, 0x80080001, 0x80E40000, 0x80E40000,              // dp3 r1.w, r0, r0
+		0x00000001, 0x80080005, 0xA0FF0020,                          // mov r5.w, c32.w
+		0x00000007, 0x80080001, 0x80FF0001,                          // rsq r1.w, r1.w
+		0x00000005, 0x800F0002, 0x80E40000, 0x80FF0001,              // mul r2, r0, r1.w
+		0x00000008, 0x80010004, 0x80E4000A, 0x80E40002,              // dp3 r4.x, r10, r2
+		0x0000000C, 0x80010004, 0x80000004, 0xA0000000,              // slt r4.x, r4.x, c0.x
+		0x00000002, 0x80010004, 0x80000004, 0x80000004,              // add r4.x, r4.x, r4.x
+		0x00000002, 0x80010004, 0x80000004, 0xA1FF0000,              // add r4.x, r4.x, -c0.w
+		0x00000005, 0x80070004, 0x80E4000A, 0x80000004,              // mul r4.xyz, r10, r4.x
+		0x00000002, 0x800F0000, 0x80E40002, 0xA0E40025,              // add r0, r2, c37
+		0x00000008, 0x80080001, 0x80E40000, 0x80E40000,              // dp3 r1.w, r0, r0
+		0x00000007, 0x80080001, 0x80FF0001,                          // rsq r1.w, r1.w
+		0x00000005, 0x800F0003, 0x80E40000, 0x80FF0001,              // mul r3, r0, r1.w
+		0x00000008, 0x80020005, 0x81E40004, 0x80E40003,              // dp3 r5.y, -r4, r3
+		0x00000008, 0x80010005, 0x81E40004, 0xA0E40025,              // dp3 r5.x, -r4, c37
+		0x0000000B, 0x800F0000, 0x80000005, 0xA0E40000,              // max r0, r5.x, c0
+		0x00000005, 0x800F0001, 0x80000005, 0xA0E4001A,              // mul r1, r5.x, c26
+		0x00000002, 0x800F0001, 0x80E40001, 0xA0E4001B,              // add r1, r1, c27
+		0x00000004, 0x800F0001, 0x80E40001, 0x80E40008, 0xA0E40014,  // mad r1, r1, r8, c20
+		0x00000005, 0x800F0001, 0x80E40001, 0xA0E40010,              // mul r1, r1, c16
+		0x00000005, 0x800F0002, 0x80E40009, 0xA0E40015,              // mul r2, r9, c21
+		0x00000004, 0xD00F0000, 0x80E40000, 0x80E40002, 0x80E40001,  // mad oD0, r0, r2, r1
+		0x00000010, 0x800F0000, 0x80E40005,                          // lit r0, r5
+		0x00000005, 0xD0070001, 0x80AA0000, 0xA0E40020,              // mul oD1.xyz, r0.z, c32
+		0x0000FFFF,                                                  // end
+	};
+
+	static constexpr int VSULT_TWOSIDE_LAMBERT_Pointer = 0x33F04C;
+	static constexpr int VSULT_TWOSIDE_SPECULAR_Pointer = 0x33F050;
+
 public:
 	std::string_view description() override
 	{
@@ -164,33 +233,10 @@ public:
 
 	bool apply() override
 	{
-		// Cutscene chars (and some stage models) are setup with M_MA_DOUBLESIDE_LIGHTING MatAttrib flag, which makes use of the VSULT_TWOSIDE_* shaders
-		// Unfortunately these shaders seem incomplete and just flip the lighting direction, causing these objects to appear incorrect
-		// This "fixes" them by just pointing VSULT_TWOSIDE_* vertex shaders to use VSULT_DOUBLE_* vertex shader code instead
-		// (this isn't a complete fix since only one side will be shaded correctly, but it's still an improvement)
-		// 
-		// Online Arcade includes HLSL_LambertLit.shad shader code which likely reveals the problem with these
-		// a commented out line was meant to set oB0 output register, to shade the backside of vertexes
-		// but this register only appears to exist on Xbox OG, and sadly wasn't carried forward into DX9
-		// 
-		// In C2C it seems instead of trying to emulate this with pixel shaders, the TWOSIDE shaders instead just flip the light direction
-		// Maybe this helped to fix /something/ in the game, but it ended up breaking a whole lot more
-		// By patching the TWOSIDE shaders to use the normal DOUBLE ones instead that seems to fix most of the shading issues found
-		// 
-		// In Lindbergh it seems DOUBLE_LAMBERT is handled by fixed_vs000.vp, and TWOSIDE_LAMBERT by fixed_vs018.vp
-		// Interestingly Lindbergh seems to calculate the backside color different to how C2C and the commented-out Online Arcade code did
-		// Sadly trying to copy that implementation doesn't work, guess Lindbergh might use a pixel shader somewhere to split the colors of each side?
-
-		auto* VSULT_DOUBLE_LAMBERT = Module::exe_ptr<uint8_t>(0x21FB48);
-		auto* VSULT_DOUBLE_SPECULAR = Module::exe_ptr<uint8_t>(0x21FC88);
-
-		constexpr int VSULT_TWOSIDE_LAMBERT_Pointer = 0x33F04C;
-		constexpr int VSULT_TWOSIDE_SPECULAR_Pointer = 0x33F050;
-
-		// The pointers are read each time a shader is set, so putting the
-		// originals back takes effect on the next draw.
-		static TogglePatch lambertPatch = TogglePatch::value(Module::exe_ptr(VSULT_TWOSIDE_LAMBERT_Pointer), VSULT_DOUBLE_LAMBERT);
-		static TogglePatch specularPatch = TogglePatch::value(Module::exe_ptr(VSULT_TWOSIDE_SPECULAR_Pointer), VSULT_DOUBLE_SPECULAR);
+		// The pointers are only read when a model's shaders are joined, as it loads, so
+		// a change shows on models loaded afterwards and not on ones already on screen.
+		static TogglePatch lambertPatch = TogglePatch::value(Module::exe_ptr(VSULT_TWOSIDE_LAMBERT_Pointer), &TwoSideLambert[0]);
+		static TogglePatch specularPatch = TogglePatch::value(Module::exe_ptr(VSULT_TWOSIDE_SPECULAR_Pointer), &TwoSideSpecular[0]);
 
 		lambertPatch.set(Settings::FixIncorrectShading);
 		specularPatch.set(Settings::FixIncorrectShading);
