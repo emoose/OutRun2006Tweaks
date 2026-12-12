@@ -14,7 +14,7 @@ namespace Settings
 		{ "Disable all letterboxing", "Letterbox menus only, disabled when in-game",
 		  "Always letterbox (only use with Centered 4:3 UI)" } };
 	Setting<bool> HUDArcadeBottomRow{ "Graphics", "HUDArcadeBottomRow", true,
-		"Moves the race HUD's bottom row (speedometer, speed, km/h, gear bar, Heart Attack heart x and count) down to where "
+		"Moves the race HUD's bottom row (speedometer, speed, km/h, gear bar, AT/MT and REV, Heart Attack heart x and count) down to where "
 		"the arcade OutRun 2 SP draws it. C2C moved it up about 17-25 units (of 480), likely for the TV safe area." };
 	Setting<int> HeartAttackGirlfriendOffsetY{ "Graphics", "HeartAttackGirlfriendOffsetY", 30,
 		"Moves the girlfriend's silhouette in the Heart Attack HUD down by this many units of a 480-line screen. "
@@ -768,6 +768,10 @@ class HUDArcadeLayout : public Hook
 		{ 0xB9052, 8, true, 25.0f, false },  // gear bar frame (0x2C00A1/A2), measured vs arcade screenshots
 		{ 0xB906A, 8, true, 25.0f, false },  // gear bar lit gear (0x2C00A3..)
 		{ 0xBCEF4, 8, false, 25.0f, false }, // Heart Attack heart count digits (0x4BCD50)
+		{ 0xBE509, 8, true, 25.0f, false },  // Time Attack MT label 0x2C00AA (0x4BE4B0), next to the gear bar
+		{ 0xBE518, 8, true, 25.0f, false },  // Time Attack AT label 0x2C00A9
+		{ 0xB908C, 0, false, 17.0f, false }, // manual REV label 0x2C00D3 (0x42D280, int y just pushed; the call itself is hooked
+		{ 0xB90A9, 0, false, 17.0f, false }, //   by UI scaling), and its shift lamp 0x2C0115: with the dial
 		{ 0xBCDF7, 8, true, 0.0f, true },    // Heart Attack girlfriend 0x2C006D (HeartAttackGirlfriendOffsetY)
 	};
 	static constexpr int FrameCall = 0xBEBD4;  // put 0x2C0030 (HUD frame: labels + heart x)
