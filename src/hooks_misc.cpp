@@ -297,6 +297,26 @@ class AllowCharacterSelection : public Hook
 		hook_orig.thiscall(thisptr, button);
 	}
 
+	// Runs when the license select menus give a new profile its default name. The
+	// license screen copies these profile fields into its selections when it opens.
+	static constexpr int CharacterSlotCount = 6;   // 2 x 3 grid on the license screen
+	static constexpr int NationalityCount = 26;    // 4 column grid, last row half full
+	static constexpr int SymbolCount = 12;         // 3 column grid, 4 rows
+	inline static int* PlayerCharaIdx = nullptr;
+	inline static int* PlayerNationality = nullptr;
+	inline static int* PlayerSymbol = nullptr;
+
+	inline static SafetyHookMid NewLicense_hook = {};
+	inline static SafetyHookMid NewLicense2_hook = {};
+	static void NewLicense_dest(SafetyHookContext& ctx)
+	{
+		std::random_device rd;
+		std::mt19937 gen(rd());
+		*PlayerCharaIdx = std::uniform_int_distribution<>(0, CharacterSlotCount - 1)(gen);
+		*PlayerNationality = std::uniform_int_distribution<>(0, NationalityCount - 1)(gen);
+		*PlayerSymbol = std::uniform_int_distribution<>(0, SymbolCount - 1)(gen);
+	}
+
 public:
 	std::string_view description() override
 	{
@@ -320,6 +340,14 @@ public:
 
 		constexpr int Sumo_CharacterSelectBtnPress_Addr = 0xDDC50;
 		hook_orig = safetyhook::create_inline(Module::exe_ptr(Sumo_CharacterSelectBtnPress_Addr), destination);
+
+		PlayerCharaIdx = Module::exe_ptr<int>(0x3C2400);
+		PlayerNationality = Module::exe_ptr<int>(0x3C23FC);
+		PlayerSymbol = Module::exe_ptr<int>(0x3C23F8);
+		constexpr int NewLicense_DefaultNameSet_Addr = 0xE1F17;
+		constexpr int NewLicense2_DefaultNameSet_Addr = 0xE2C61;
+		NewLicense_hook = safetyhook::create_mid(Module::exe_ptr(NewLicense_DefaultNameSet_Addr), NewLicense_dest);
+		NewLicense2_hook = safetyhook::create_mid(Module::exe_ptr(NewLicense2_DefaultNameSet_Addr), NewLicense_dest);
 
 		return !!hook_orig;
 	}
@@ -389,6 +417,7 @@ class FixDriverMotionRetarget : public Hook
 	// Kdata fields: rest rotation xyz in radians, and the bone's child count
 	static constexpr int Kdata_RestRotate = 0x18;
 	static constexpr int Kdata_ChildCount = 0x30;
+	static constexpr int Kdata_NodeType = 0x04;     // 4 marks an IK effector
 
 	// For each bone of the motion's set: its index in the playing set or -1, and whether
 	// its rotation channels are left out. Skinning helpers at the end of a chain can sit
@@ -404,10 +433,14 @@ class FixDriverMotionRetarget : public Hook
 	inline static Remap remap[MaxBoneSets][MaxBoneSets];
 	inline static bool remapBuilt[MaxBoneSets][MaxBoneSets] = {};
 
+	// The ST_BoneData array ends at an entry with no bones
 	static int bone_set_count()
 	{
-		int count = int((*bonedata)->kdata_off / sizeof(BoneData));
-		return count < MaxBoneSets ? count : MaxBoneSets;
+		int limit = int((*bonedata)->kdata_off / sizeof(BoneData));
+		int count = 0;
+		while (count < limit && count < MaxBoneSets && (*bonedata)[count].bone_count != 0)
+			count++;
+		return count;
 	}
 
 	static const uint8_t* bone_kdata(int set, int bone)
@@ -546,10 +579,82 @@ class FixDriverMotionRetarget : public Hook
 				pin_leg_parts_to_hips(reinterpret_cast<uint8_t*>(rd_chara_tbl[chrset]));
 	}
 
+	// A motion's own bone set field is not reliable: the stage event motions are
+	// labelled one set below the rig they were built on, and play correctly only because
+	// the game ignores the label. The rig a motion fits is found from its keys instead.
+	// Motions key position only on the root and on IK effectors, which sit at different
+	// indices on each rig, so the rig whose effectors hold the most of the motion's
+	// position keys is the one it was made for. Several rigs share a layout, so ties go
+	// to the playing rig, then to the motion's label, and a motion with no position keys
+	// past the root plays as it is.
+	static int detect_motion_set(const uint8_t* mot, const uint8_t* base, int playingSet)
+	{
+		// ST_MotionData: +0x2 flags (bit 1: u16 key pairs), +0x8 key list size, +0xC its offset
+		bool wide = (*reinterpret_cast<const uint16_t*>(mot + 0x2) & 2) != 0;
+		uint32_t keysSize = *reinterpret_cast<const uint32_t*>(mot + 0x8);
+		const uint8_t* keys = base + *reinterpret_cast<const uint32_t*>(mot + 0xC);
+
+		std::vector<int> moved;
+		int pairCount = int(keysSize / (wide ? 4 : 2));
+		for (int k = 0; k < pairCount; k++)
+		{
+			int bone = wide ? reinterpret_cast<const uint16_t*>(keys)[k * 2] : keys[k * 2];
+			int mask = wide ? reinterpret_cast<const uint16_t*>(keys)[k * 2 + 1] : keys[k * 2 + 1];
+			if (bone > 2 && (mask & 0x38))
+				moved.push_back(bone);
+		}
+		if (moved.empty())
+			return playingSet;
+
+		auto score = [&](int set)
+		{
+			int count = (*bonedata)[set].bone_count;
+			int hits = 0;
+			for (int bone : moved)
+				if (bone < count && *(bone_kdata(set, bone) + Kdata_NodeType) == 4)
+					hits++;
+			return hits;
+		};
+
+		int best = playingSet;
+		int bestScore = score(playingSet);
+
+		int labelSet = *reinterpret_cast<const uint16_t*>(mot);
+		if (labelSet < bone_set_count() && score(labelSet) > bestScore)
+		{
+			best = labelSet;
+			bestScore = score(labelSet);
+		}
+
+		for (int set = 0; set < bone_set_count(); set++)
+		{
+			int setScore = score(set);
+			if (setScore > bestScore)
+			{
+				best = set;
+				bestScore = setScore;
+			}
+		}
+		return best;
+	}
+
+	// Set by AM2M_InitMotionData for the UnfoldMdata call it makes
+	inline static int pendingMotionSet = -1;
+
+	inline static SafetyHookInline AM2M_InitMotionData_hook = {};
+	static int __cdecl AM2M_InitMotionData_dest(uint8_t* work, const uint8_t* mot, const uint8_t* base)
+	{
+		int skelSet = skeleton_set(work);
+		pendingMotionSet = skelSet >= 0 ? detect_motion_set(mot, base, skelSet) : -1;
+		int ret = AM2M_InitMotionData_hook.ccall<int>(work, mot, base);
+		pendingMotionSet = -1;
+		return ret;
+	}
+
 	inline static SafetyHookInline UnfoldMdata_hook = {};
 	static void __cdecl UnfoldMdata_dest(uint8_t* work, uint8_t* chain)
 	{
-		int motSet = *reinterpret_cast<int*>(work + Work_BoneSet);
+		int motSet = pendingMotionSet;
 		int skelSet = skeleton_set(work);
 		if (skelSet < 0 || motSet == skelSet || motSet < 0 || motSet >= bone_set_count())
 		{
@@ -628,11 +733,14 @@ public:
 		constexpr int UnfoldMdata_Addr = 0x122F70;
 		UnfoldMdata_hook = safetyhook::create_inline(Module::exe_ptr(UnfoldMdata_Addr), UnfoldMdata_dest);
 
+		constexpr int AM2M_InitMotionData_Addr = 0x120750;
+		AM2M_InitMotionData_hook = safetyhook::create_inline(Module::exe_ptr(AM2M_InitMotionData_Addr), AM2M_InitMotionData_dest);
+
 		rd_chara_tbl = Module::exe_ptr<uintptr_t>(0x42F388);
 		constexpr int MakeRobDataTable2_Addr = 0x88B80;
 		MakeRobDataTable2_hook = safetyhook::create_inline(Module::exe_ptr(MakeRobDataTable2_Addr), MakeRobDataTable2_dest);
 
-		return !!UnfoldMdata_hook;
+		return UnfoldMdata_hook && AM2M_InitMotionData_hook;
 	}
 
 	static FixDriverMotionRetarget instance;
