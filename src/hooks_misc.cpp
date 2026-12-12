@@ -33,7 +33,9 @@ namespace Settings
 	Setting<bool> ShowOutRunMilesOnMenu{ "Misc", "ShowOutRunMilesOnMenu", true,
 		"Changes the \"Not Signed In\" text to also display number of OutRun miles." };
 	Setting<bool> AllowCharacterSelection{ "Misc", "AllowCharacterSelection", false,
-		"Allows character model to be changed on the Edit License screen. Guys besides Alberto may have modelling issues." };
+		"Allows character model to be changed on the Edit License screen. New licenses start on a random character." };
+	Setting<bool> AllowMalePassengers{ "Misc", "AllowMalePassengers", false,
+		"Lets a guy ride along when a girl drives with AllowCharacterSelection. Guys use the girls' passenger animations." };
 	Setting<bool> RandomHighwayAnimSets{ "Misc", "RandomHighwayAnimSets", false,
 		"Allows game to pick highway animations from other game modes at random, instead of just the one being played." };
 	Setting<bool> ProtectLoginData{ "Misc", "ProtectLoginData", true,
@@ -306,6 +308,16 @@ class AllowCharacterSelection : public Hook
 	inline static int* PlayerNationality = nullptr;
 	inline static int* PlayerSymbol = nullptr;
 
+	// partner_char_tbl: the passenger slot for each driver slot, in 3 columns for groups
+	// of game modes. Slots 0 to 2 are the guys and 3 to 5 the girls.
+	// These values switch each guy to a girl other than the driver.
+	static constexpr int PartnerTable_Addr = 0x2AF268;
+	static constexpr int GirlDriverPartners[3][3] = {
+		{ 4, 4, 5 },   // slot 3, Jennifer
+		{ 5, 5, 3 },   // slot 4, Clarissa
+		{ 3, 3, 4 },   // slot 5
+	};
+
 	inline static SafetyHookMid NewLicense_hook = {};
 	inline static SafetyHookMid NewLicense2_hook = {};
 	static void NewLicense_dest(SafetyHookContext& ctx)
@@ -332,6 +344,8 @@ public:
 	{
 		Settings::AllowCharacterSelection.needs_restart();
 		Settings::AllowCharacterSelection.hidden(true);
+		Settings::AllowMalePassengers.needs_restart();
+		Settings::AllowMalePassengers.hidden(true);
 	}
 
 	bool apply() override
@@ -348,6 +362,13 @@ public:
 		constexpr int NewLicense2_DefaultNameSet_Addr = 0xE2C61;
 		NewLicense_hook = safetyhook::create_mid(Module::exe_ptr(NewLicense_DefaultNameSet_Addr), NewLicense_dest);
 		NewLicense2_hook = safetyhook::create_mid(Module::exe_ptr(NewLicense2_DefaultNameSet_Addr), NewLicense_dest);
+
+		if (!Settings::AllowMalePassengers)
+		{
+			for (int driver = 0; driver < 3; driver++)
+				for (int mode = 0; mode < 3; mode++)
+					Memory::VP::Patch(Module::exe_ptr<int>(PartnerTable_Addr + ((3 + driver) * 3 + mode) * 4), GirlDriverPartners[driver][mode]);
+		}
 
 		return !!hook_orig;
 	}
