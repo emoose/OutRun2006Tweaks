@@ -12,6 +12,14 @@ namespace Settings
 	Setting<bool> SkyGlowTwoStep{ "Graphics", "SkyGlowTwoStep", true,
 		"Reduces aliasing in the sky glow effect by handling the SkyGlowFactor in two steps. "
 		"Likely not console-accurate, but can help reduce the aliasing with Factor = 4 or higher." };
+	Setting<int> SkyGlowStyle{ "Graphics", "SkyGlowStyle", 1,
+		"Which glow the SkyGlowFactor effect uses. 0 = C2C/arcade SP glow everywhere (only materials flagged to glow bloom, "
+		"so the OutRun 2 stages show almost none). 1 = Xbox/original arcade OutRun 2 glow on the OutRun 2 stages (bright "
+		"sky, clouds and road glow), C2C glow elsewhere. 2 = as 1, and on the other stages the Xbox colour glow is added to their own glow where their row of the "
+		"game's glow table has a threshold below 1.", Range<int>{ 0, 2 } };
+	Setting<float> SkyGlowStrength{ "Graphics", "SkyGlowStrength", 1.0f,
+		"How strong the glow is: 1 = as designed, 0 = none, 2 = twice as strong. Mixes between the picture before and "
+		"after the glow pass, so it works with every SkyGlowStyle.", Range<float>{ 0.0f, 2.0f } };
 	Setting<bool> RestoreXboxBrightness{ "Graphics", "RestoreXboxBrightness", false,
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
 
@@ -583,6 +591,8 @@ class RestoreSkyGlow : public Hook
 			ReduceHalf->Release();
 			ReduceHalf = nullptr;
 		}
+		ReleaseXboxGlow();
+		ReleaseGlowStrength();
 
 		GlowRelease_hook.stdcall();
 	}
@@ -663,7 +673,7 @@ class RestoreSkyGlow : public Hook
 			ReduceHalf = nullptr;
 		}
 
-		if (Settings::SkyGlowFactor > 2)
+		if (Settings::SkyGlowFactor.get() > 2)
 		{
 			if (IDirect3DDevice9* device = Game::D3DDevice())
 			{
@@ -678,6 +688,452 @@ class RestoreSkyGlow : public Hook
 				}
 			}
 		}
+	}
+
+	// (7) SkyGlowStyle: the Xbox / original arcade OutRun 2 glow.
+	//
+	// The glow above only blooms what a material flags through frame alpha. The
+	// OutRun 2 stages never flag anything (their sky writes the plain exposure the
+	// baseline is set to), so they get no glow at all, while the Xbox OutRun 2 and
+	// the 2003 arcade bloom every bright pixel there. Those games ignore alpha:
+	//  - shrink the frame (here: the buffer MakeReduceBuff just filled),
+	//  - keep saturate(colour - threshold colour), the threshold being high enough
+	//    that only the brightest few per cent survive,
+	//  - blur N times with a 4-tap diagonal average that is ADDED onto the other
+	//    buffer of a ping-pong pair, so the glow builds up pass by pass, the tap
+	//    distance d growing each pass (d += e, e += step),
+	//  - add the result onto the frame.
+	// The per-stage numbers are already in the game: C2C carries the arcade SP glow
+	// table, whose OutRun 2 course rows hold the Xbox threshold colour (fields 7-9),
+	// pass count (10) and blur steps (11, 12). Nothing here is tuned by hand.
+	static constexpr int DispGlowFilter_Addr = 0x14F00;
+	static constexpr int GlowParamTable_Addr = 0x222528; // rows of 17 dwords, first 15 = OutRun 2 course
+	static constexpr int GlowParamTable_OR2Rows = 15;
+	static constexpr int GlowParamTable_Rows = 66;       // the game picks row (stage glow id % 66)
+	static constexpr int GlowFadeTarget_Addr = 0x2280C0; // value fields 2 and 6 are faded towards between stages
+	static constexpr int GlowRowSize = 0x44;
+
+	inline static IDirect3DTexture9* XboxGlowTex[2] = {};
+	inline static IDirect3DStateBlock9* XboxGlowState = nullptr;
+	inline static UINT XboxGlowW = 0, XboxGlowH = 0;
+
+	static void ReleaseXboxGlow()
+	{
+		for (auto*& t : XboxGlowTex)
+		{
+			if (t)
+				t->Release();
+			t = nullptr;
+		}
+		if (XboxGlowState)
+			XboxGlowState->Release();
+		XboxGlowState = nullptr;
+		XboxGlowW = XboxGlowH = 0;
+	}
+
+	// Index of the table row the live parameters came from (fields 7-12 are copied
+	// unchanged; only 2 and 6 fade), searching the first `rows` rows, or -1.
+	static int XboxGlowRow(int rows = GlowParamTable_OR2Rows)
+	{
+		const uint8_t* live = Module::exe_ptr<uint8_t>(GlowParam0_Addr);
+		const uint8_t* table = Module::exe_ptr<uint8_t>(GlowParamTable_Addr);
+		for (int i = 0; i < rows; i++)
+			if (memcmp(live + 7 * 4, table + i * GlowRowSize + 7 * 4, 6 * 4) == 0)
+				return i;
+		return -1;
+	}
+
+	// Every stage runs on its own row of the table, as the arcade SP glow block holds
+	// the same fields for the SP/C2C stages (threshold colour 7-9, passes 10, blur
+	// 11-12). Their thresholds are often lower or per channel (Palm Beach SP: blue
+	// 0.75), so those stages bloom more; a row whose threshold is 1.0 or whose pass
+	// count is 0 has no Xbox-style glow, as on the console.
+
+	struct XboxGlowVertex
+	{
+		float x, y, z, rhw;
+		float uv[4][2];
+	};
+
+	// Full-target quad; texcoord set n is offset by (du[n], dv[n]).
+	static void XboxGlowQuad(IDirect3DDevice9* device, float w, float h, const float du[4], const float dv[4])
+	{
+		XboxGlowVertex v[4];
+		const float pos[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+		for (int i = 0; i < 4; i++)
+		{
+			v[i].x = pos[i][0] * w - 0.5f;
+			v[i].y = pos[i][1] * h - 0.5f;
+			v[i].z = 0.0f;
+			v[i].rhw = 1.0f;
+			for (int n = 0; n < 4; n++)
+			{
+				v[i].uv[n][0] = pos[i][0] + du[n];
+				v[i].uv[n][1] = pos[i][1] + dv[n];
+			}
+		}
+		device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(XboxGlowVertex));
+	}
+
+	static void XboxGlowStage(IDirect3DDevice9* device, DWORD stage, DWORD op, DWORD arg1, DWORD arg2, DWORD arg0 = D3DTA_CURRENT)
+	{
+		device->SetTextureStageState(stage, D3DTSS_COLOROP, op);
+		device->SetTextureStageState(stage, D3DTSS_COLORARG1, arg1);
+		device->SetTextureStageState(stage, D3DTSS_COLORARG2, arg2);
+		device->SetTextureStageState(stage, D3DTSS_COLORARG0, arg0);
+		device->SetTextureStageState(stage, D3DTSS_ALPHAOP, op == D3DTOP_DISABLE ? D3DTOP_DISABLE : D3DTOP_SELECTARG1);
+		device->SetTextureStageState(stage, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+		device->SetTextureStageState(stage, D3DTSS_TEXCOORDINDEX, stage);
+		device->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+		device->SetTextureStageState(stage, D3DTSS_RESULTARG, D3DTA_CURRENT);
+	}
+
+	static bool DrawXboxGlow()
+	{
+		IDirect3DDevice9* device = Game::D3DDevice();
+		IDirect3DTexture9* reduced = *Module::exe_ptr<IDirect3DTexture9*>(LatestTex_Addr);
+		if (!device || !reduced)
+			return false;
+
+		const float* param = Module::exe_ptr<float>(GlowParam0_Addr);
+		const int row = XboxGlowRow();
+		const int passes = *Module::exe_ptr<int>(GlowAmount_Addr);
+		const float step1 = param[11], step2 = param[12];
+		if (passes <= 0 || passes > 16 || !(step1 >= 0.0f && step1 < 8.0f) || !(step2 >= 0.0f && step2 < 8.0f))
+			return false;
+
+		// Threshold = 1 - strength * colour * fade. The table holds it unfaded; the
+		// game fades field 6 of the live copy between stages, so the fade is read
+		// back from it against the row it was copied from.
+		float fade = 1.0f;
+		const int sourceRow = row >= 0 ? row : XboxGlowRow(GlowParamTable_Rows);
+		if (sourceRow >= 0)
+		{
+			const float target = *Module::exe_ptr<float>(GlowFadeTarget_Addr);
+			const float rowValue = Module::exe_ptr<float>(GlowParamTable_Addr + sourceRow * GlowRowSize)[6];
+			if (rowValue != target)
+				fade = (param[6] - target) / (rowValue - target);
+			fade = std::clamp(fade, 0.0f, 1.0f);
+		}
+		float threshold[3];
+		for (int c = 0; c < 3; c++)
+			threshold[c] = std::clamp(1.0f - (1.0f - param[7 + c]) * fade, 0.0f, 1.0f);
+
+		// The table keeps two of the three blur steps of the Xbox; the first one
+		// continues the same progression.
+		const float step0 = (std::max)(0.0f, 2.0f * step1 - step2);
+
+		// Logged when the source row or the fade (in tenths) changes.
+		static int loggedKey = -1;
+		const int logKey = (sourceRow + 1) * 100 + int(fade * 10.0f);
+		if (logKey != loggedKey)
+		{
+			loggedKey = logKey;
+			spdlog::info("RestoreSkyGlow: Xbox glow, table row {} ({}), {} passes, threshold {:.3f} {:.3f} {:.3f} (fade {:.3f}), blur {:.2f} {:.2f} {:.2f}",
+				sourceRow, row >= 0 ? "OutRun 2 course" : "other stage, its own row", passes,
+				threshold[0], threshold[1], threshold[2], fade, step0, step1, step2);
+		}
+
+		D3DSURFACE_DESC rd;
+		if (FAILED(reduced->GetLevelDesc(0, &rd)))
+			return false;
+		if (XboxGlowW != rd.Width || XboxGlowH != rd.Height || !XboxGlowTex[0] || !XboxGlowTex[1])
+		{
+			ReleaseXboxGlow();
+			for (auto*& t : XboxGlowTex)
+				if (FAILED(device->CreateTexture(rd.Width, rd.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
+					D3DPOOL_DEFAULT, &t, nullptr)))
+				{
+					ReleaseXboxGlow();
+					return false;
+				}
+			XboxGlowW = rd.Width;
+			XboxGlowH = rd.Height;
+			spdlog::info("RestoreSkyGlow: Xbox glow buffers {}x{}", XboxGlowW, XboxGlowH);
+		}
+		if (!XboxGlowState && FAILED(device->CreateStateBlock(D3DSBT_ALL, &XboxGlowState)))
+			return false;
+
+		IDirect3DSurface9* frame = nullptr;
+		IDirect3DSurface9* depth = nullptr;
+		IDirect3DSurface9* glow[2] = {};
+		D3DVIEWPORT9 viewport;
+		device->GetRenderTarget(0, &frame);
+		device->GetDepthStencilSurface(&depth);
+		device->GetViewport(&viewport);
+		XboxGlowTex[0]->GetSurfaceLevel(0, &glow[0]);
+		XboxGlowTex[1]->GetSurfaceLevel(0, &glow[1]);
+		XboxGlowState->Capture();
+
+		device->SetDepthStencilSurface(nullptr);
+		device->SetVertexShader(nullptr);
+		device->SetPixelShader(nullptr);
+		device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX4);
+		device->SetRenderState(D3DRS_ZENABLE, FALSE);
+		device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+		device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+		device->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
+		device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+		device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+		device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+		device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+		for (DWORD s = 0; s < 4; s++)
+		{
+			device->SetSamplerState(s, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+			device->SetSamplerState(s, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+			device->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+			device->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+			device->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+			device->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
+		}
+		const float zero[4] = {};
+		const float w = float(XboxGlowW), h = float(XboxGlowH);
+
+		// Threshold: reduced frame minus the threshold colour into buffer 0, which
+		// buffer 1 starts as a copy of.
+		device->SetRenderTarget(0, glow[0]);
+		device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		device->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_COLORVALUE(threshold[0], threshold[1], threshold[2], 0.0f));
+		device->SetTexture(0, reduced);
+		XboxGlowStage(device, 0, D3DTOP_SUBTRACT, D3DTA_TEXTURE, D3DTA_TFACTOR);
+		XboxGlowStage(device, 1, D3DTOP_DISABLE, D3DTA_TEXTURE, D3DTA_CURRENT);
+		XboxGlowQuad(device, w, h, zero, zero);
+		device->StretchRect(glow[0], nullptr, glow[1], nullptr, D3DTEXF_POINT);
+
+		// Blur: four taps at (+-d, +-d), averaged (stages 1-3: current + tap * 1/4),
+		// ADDED onto the other buffer. d is in units of the console's 160x120
+		// buffer (its height), kept square in screen pixels at any aspect ratio.
+		device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+		device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+		device->SetRenderState(D3DRS_TEXTUREFACTOR, D3DCOLOR_COLORVALUE(0.25f, 0.25f, 0.25f, 0.0f));
+		XboxGlowStage(device, 0, D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTA_TFACTOR);
+		for (DWORD s = 1; s < 4; s++)
+			XboxGlowStage(device, s, D3DTOP_MULTIPLYADD, D3DTA_TEXTURE, D3DTA_TFACTOR, D3DTA_CURRENT); // arg1 * arg2 + arg0
+		float d = step0, e = step1;
+		int k = 0;
+		for (int i = 0; i < passes; i++)
+		{
+			const float dv = d / 120.0f;
+			const float du = dv * h / w;
+			const float tu[4] = { -du, du, du, -du };
+			const float tv[4] = { -dv, -dv, dv, dv };
+			device->SetRenderTarget(0, glow[k ^ 1]);
+			for (DWORD s = 0; s < 4; s++)
+				device->SetTexture(s, XboxGlowTex[k]);
+			XboxGlowQuad(device, w, h, tu, tv);
+			d += e;
+			e += step2;
+			k ^= 1;
+		}
+
+		// Composite: frame += glow, stretched over the frame.
+		D3DSURFACE_DESC fd = {};
+		if (frame)
+			frame->GetDesc(&fd);
+		device->SetRenderTarget(0, frame);
+		XboxGlowStage(device, 0, D3DTOP_SELECTARG1, D3DTA_TEXTURE, D3DTA_CURRENT);
+		XboxGlowStage(device, 1, D3DTOP_DISABLE, D3DTA_TEXTURE, D3DTA_CURRENT);
+		device->SetTexture(0, XboxGlowTex[k]);
+		for (DWORD s = 1; s < 4; s++)
+			device->SetTexture(s, nullptr);
+		XboxGlowQuad(device, float(fd.Width), float(fd.Height), zero, zero);
+
+		XboxGlowState->Apply();
+		device->SetRenderTarget(0, frame);
+		device->SetDepthStencilSurface(depth);
+		device->SetViewport(&viewport);
+		for (auto* s : { frame, depth, glow[0], glow[1] })
+			if (s)
+				s->Release();
+		return true;
+	}
+
+	// The SP/C2C stages' own glow is the alpha-mask glow above: their rows raise the
+	// exposure (field 0) and other alpha-path fields, which the OutRun 2 rows leave
+	// neutral. Their threshold fields 7-9 are often 1.0 (no colour glow), so they
+	// must keep their own glow; style 2 only adds the colour glow on top where the
+	// row has a threshold below 1.
+	static bool XboxGlowRowHasThreshold()
+	{
+		const float* param = Module::exe_ptr<float>(GlowParam0_Addr);
+		return param[7] < 1.0f || param[8] < 1.0f || param[9] < 1.0f;
+	}
+
+	// (6) The glow extract (ps_1_1 bytecode the game creates at InitFilter) keeps a texel
+	// when dot(alpha * (2 * colour - 1) - (2 * c0 - 1), 2 * c1 - 1) >= 0, c1 being the
+	// stage's colour direction. On the NV2A the dot product feeds the test. The PC
+	// bytecode computes it with dp3_x2 r1.xyz and co-issues the test,
+	// add r0.w, -r1.z, c7.w, in the same slot; co-issued instructions read their
+	// sources before either writes, so the test reads the r1.z of the step before,
+	// alpha * (2 * blue - 1) - (2 * c0.b - 1): blue alone instead of the direction.
+	// Where the direction is roughly neutral (Sunny Beach) that is close enough; where
+	// it is warm (National Park's (1, 1, -1): autumn leaves, clouds) it keeps the blue
+	// sky and drops what should glow, and the stage loses its glow. Measured against
+	// the game's own extract output: the "reads the old r1.z" model matches it.
+	//
+	// The fix moves the mask step, sub_x4_sat r1.xyz, t0.w, c2, from the end to just
+	// after the dp3 and co-issues the test with it instead: the test then reads r1.z
+	// after the dp3 (the dot) and before the mask step overwrites it. Same eight
+	// arithmetic slots, the ps_1_1 limit (a ninth, as in letting the test run on its
+	// own, makes CreatePixelShader fail and the extract runs with no shader: the whole
+	// frame glows). Tokens 29-54 of the bytecode, before and after:
+	static constexpr int GlowExtract_Bytecode_Addr = 0x222348;
+	static constexpr int GlowExtract_First = 29;
+	static constexpr uint32_t GlowExtract_Original[] = {
+		0x00000008, 0x81070001, 0x80E40001, 0x84E40000,             // dp3_x2 r1.xyz, r1, r0_bx2
+		0x40000002, 0x80080000, 0x81AA0001, 0xA0FF0007,             // + add r0.w, -r1.z, c7.w
+		0x00000050, 0x80070000, 0x80FF0000, 0xA0FF0006, 0xB0E40000, // cnd r0.xyz, r0.w, c6.w, t0
+		0x40000050, 0x80080000, 0x80FF0000, 0xA0E40006, 0xA0FF0007, // + cnd r0.w, r0.w, c6, c7.w
+		0x00000003, 0x82170001, 0xB0FF0000, 0xA0E40002,             // sub_x4_sat r1.xyz, t0.w, c2
+		0x00000003, 0x80070000, 0x80E40000, 0x86E40001,             // sub r0.xyz, r0, 1-r1
+	};
+	static constexpr uint32_t GlowExtract_Fixed[] = {
+		0x00000008, 0x81070001, 0x80E40001, 0x84E40000,             // dp3_x2 r1.xyz, r1, r0_bx2
+		0x00000003, 0x82170001, 0xB0FF0000, 0xA0E40002,             // sub_x4_sat r1.xyz, t0.w, c2
+		0x40000002, 0x80080000, 0x81AA0001, 0xA0FF0007,             // + add r0.w, -r1.z, c7.w
+		0x00000050, 0x80070000, 0x80FF0000, 0xA0FF0006, 0xB0E40000, // cnd r0.xyz, r0.w, c6.w, t0
+		0x40000050, 0x80080000, 0x80FF0000, 0xA0E40006, 0xA0FF0007, // + cnd r0.w, r0.w, c6, c7.w
+		0x00000003, 0x80070000, 0x80E40000, 0x86E40001,             // sub r0.xyz, r0, 1-r1
+	};
+	static_assert(sizeof(GlowExtract_Original) == sizeof(GlowExtract_Fixed));
+
+	inline static SafetyHookInline DispGlowFilter_hook = {};
+
+	// SkyGlowStrength: the glow pass only ever adds to the frame, so the result at
+	// strength s is before + s * (after - before). The frame is copied before the
+	// pass, and afterwards mixed back with alpha blending (blend factors stay within
+	// 0..1): s <= 1: frame = after * s + before * (1 - s); s > 1: a copy of the
+	// result is added once more scaled by (s - 1), and before * (s - 1) taken off.
+	inline static IDirect3DTexture9* GlowStrengthTex[2] = {};
+	inline static UINT GlowStrengthW = 0, GlowStrengthH = 0;
+	static void ReleaseGlowStrength()
+	{
+		for (auto*& t : GlowStrengthTex)
+			if (t) { t->Release(); t = nullptr; }
+		GlowStrengthW = GlowStrengthH = 0;
+	}
+	static void GlowStrengthQuad(IDirect3DDevice9* device, IDirect3DTexture9* tex, float w, float h)
+	{
+		struct V { float x, y, z, rhw, u, v; };
+		const V q[4] = { { -0.5f, -0.5f, 0, 1, 0, 0 }, { w - 0.5f, -0.5f, 0, 1, 1, 0 },
+			{ -0.5f, h - 0.5f, 0, 1, 0, 1 }, { w - 0.5f, h - 0.5f, 0, 1, 1, 1 } };
+		device->SetTexture(0, tex);
+		device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(V));
+	}
+	static void __stdcall DispGlowFilter_strength()
+	{
+		const float s = float(Settings::SkyGlowStrength);
+		IDirect3DDevice9* device = Game::D3DDevice();
+		IDirect3DSurface9* frame = nullptr;
+		if (s == 1.0f || !device || FAILED(device->GetRenderTarget(0, &frame)) || !frame)
+		{
+			if (frame) frame->Release();
+			DispGlowFilter_dest();
+			return;
+		}
+		D3DSURFACE_DESC fd = {};
+		frame->GetDesc(&fd);
+		if (fd.Width != GlowStrengthW || fd.Height != GlowStrengthH)
+		{
+			ReleaseGlowStrength();
+			bool ok = true;
+			for (auto*& t : GlowStrengthTex)
+				ok = ok && SUCCEEDED(device->CreateTexture(fd.Width, fd.Height, 1, D3DUSAGE_RENDERTARGET, fd.Format, D3DPOOL_DEFAULT, &t, nullptr));
+			if (!ok) { ReleaseGlowStrength(); frame->Release(); DispGlowFilter_dest(); return; }
+			GlowStrengthW = fd.Width; GlowStrengthH = fd.Height;
+		}
+		IDirect3DSurface9* before = nullptr;
+		GlowStrengthTex[0]->GetSurfaceLevel(0, &before);
+		device->StretchRect(frame, nullptr, before, nullptr, D3DTEXF_POINT);
+
+		DispGlowFilter_dest();
+
+		IDirect3DStateBlock9* sb = nullptr;
+		device->CreateStateBlock(D3DSBT_ALL, &sb);
+		IDirect3DSurface9* rt = nullptr;
+		device->GetRenderTarget(0, &rt);
+		device->SetRenderTarget(0, frame);
+		device->SetDepthStencilSurface(nullptr);
+		device->SetVertexShader(nullptr);
+		device->SetPixelShader(nullptr);
+		device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+		device->SetRenderState(D3DRS_ZENABLE, FALSE);
+		device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+		device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+		device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+		device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
+		device->SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE);
+		device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+		device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+		device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+		device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+		device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+		device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+		device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+		device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+		device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+		device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+		const D3DVIEWPORT9 vp = { 0, 0, fd.Width, fd.Height, 0.0f, 1.0f };
+		device->SetViewport(&vp);
+		const float w = float(fd.Width), h = float(fd.Height);
+		auto factor = [](float f) { int v = int(f * 255.0f + 0.5f); v = v < 0 ? 0 : v > 255 ? 255 : v; return D3DCOLOR_ARGB(v, v, v, v); };
+		if (s < 1.0f)
+		{
+			// frame = before * (1 - s) + after * s
+			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+			device->SetRenderState(D3DRS_BLENDFACTOR, factor(1.0f - s));
+			device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+			device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVBLENDFACTOR);
+			GlowStrengthQuad(device, GlowStrengthTex[0], w, h);
+		}
+		else
+		{
+			// frame = after + (s - 1) * after - (s - 1) * before
+			IDirect3DSurface9* after = nullptr;
+			GlowStrengthTex[1]->GetSurfaceLevel(0, &after);
+			device->StretchRect(frame, nullptr, after, nullptr, D3DTEXF_POINT);
+			after->Release();
+			device->SetRenderState(D3DRS_BLENDFACTOR, factor(s - 1.0f));
+			device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
+			device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+			GlowStrengthQuad(device, GlowStrengthTex[1], w, h);
+			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_REVSUBTRACT);
+			GlowStrengthQuad(device, GlowStrengthTex[0], w, h);
+		}
+		if (sb) { sb->Apply(); sb->Release(); }
+		device->SetRenderTarget(0, rt ? rt : frame);
+		if (rt) rt->Release();
+		before->Release();
+		frame->Release();
+	}
+
+	static void __stdcall DispGlowFilter_dest()
+	{
+		const int style = Settings::SkyGlowStyle.get();
+		// The original's own conditions: glow switched on in the render config,
+		// and a stage that has glow (pass count 0 = off, on the Xbox too).
+		const bool glowOn = style > 0 && (*Module::exe_ptr<uint8_t>(RenderCfgGlow_Addr) & 3) == 2
+			&& *Module::exe_ptr<int>(GlowAmount_Addr) != 0;
+
+		// OutRun 2 course: the Xbox glow alone (its rows give the alpha glow nothing).
+		if (glowOn && XboxGlowRow() >= 0 && DrawXboxGlow())
+			return;
+
+		// Other stages, style 2: colour glow first (it only reads the reduced frame
+		// and writes RGB), then the stage's own alpha-mask glow as usual.
+		if (glowOn && style == 2 && XboxGlowRowHasThreshold())
+			DrawXboxGlow();
+
+		DispGlowFilter_hook.stdcall();
 	}
 
 	inline static SafetyHookInline ClearBuffer_hook = {};
@@ -725,15 +1181,31 @@ public:
 	bool apply() override
 	{
 		// Note: hooks/patches are always applied regardless of INI settings, so they can be changed at runtime
-		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(Settings::SkyGlowFactor > 0 ? 1 : 0));
+		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(Settings::SkyGlowFactor.get() > 0 ? 1 : 0));
 
-		Memory::VP::Patch(Module::exe_ptr(AlphaOpTable_ps11_Entry0Snippet), uintptr_t(Snippet_ps11));
-		Memory::VP::Patch(Module::exe_ptr(AlphaOpTable_ps14_Entry0Snippet), uintptr_t(Snippet_ps14));
+		// The alpha mask fixes (1)-(3) stay on for every style: the SP/C2C stages
+		// keep their own glow in style 2 too.
+		{
+			Memory::VP::Patch(Module::exe_ptr(AlphaOpTable_ps11_Entry0Snippet), uintptr_t(Snippet_ps11));
+			Memory::VP::Patch(Module::exe_ptr(AlphaOpTable_ps14_Entry0Snippet), uintptr_t(Snippet_ps14));
 
-		for (int addr : { AlphaRefCompare_Imm, AlphaRefReassert_Imm })
-			Memory::VP::Patch(Module::exe_ptr<uint32_t>(addr), uint32_t(1));
+			for (int addr : { AlphaRefCompare_Imm, AlphaRefReassert_Imm })
+				Memory::VP::Patch(Module::exe_ptr<uint32_t>(addr), uint32_t(1));
 
-		Memory::VP::Patch(Module::exe_ptr(MaterialKeepsAlpha_Addr), { 0x30, 0xC0 }); // and al, 1 -> xor al, al
+			Memory::VP::Patch(Module::exe_ptr(MaterialKeepsAlpha_Addr), { 0x30, 0xC0 }); // and al, 1 -> xor al, al
+
+			// (6) Extract shader co-issue: see GlowExtract_* above.
+			uint32_t* code = Module::exe_ptr<uint32_t>(GlowExtract_Bytecode_Addr) + GlowExtract_First;
+			if (memcmp(code, GlowExtract_Original, sizeof(GlowExtract_Original)) != 0)
+				spdlog::warn("RestoreSkyGlow: glow extract shader not as expected, colour test left as is");
+			else
+			{
+				DWORD old;
+				VirtualProtect(code, sizeof(GlowExtract_Fixed), PAGE_EXECUTE_READWRITE, &old);
+				memcpy(code, GlowExtract_Fixed, sizeof(GlowExtract_Fixed));
+				VirtualProtect(code, sizeof(GlowExtract_Fixed), old, &old);
+			}
+		}
 
 		// jz over the one time setup, six bytes.
 		Memory::VP::Nop(Module::exe_ptr(InitFilter_EnabledCheck_Addr), 6);
@@ -743,10 +1215,13 @@ public:
 		MakeReduceBuff_hook = safetyhook::create_inline(Module::exe_ptr(MakeReduceBuff_Addr), MakeReduceBuff_dest);
 		GlowRelease_hook = safetyhook::create_inline(Module::exe_ptr(GlowRelease_Addr), GlowRelease_dest);
 		BlurGlowImage_hook = safetyhook::create_inline(Module::exe_ptr(BlurGlowImage_Addr), BlurGlowImage_dest);
+		DispGlowFilter_hook = safetyhook::create_inline(Module::exe_ptr(DispGlowFilter_Addr), DispGlowFilter_strength);
+		if (!DispGlowFilter_hook)
+			spdlog::warn("RestoreSkyGlow: DispGlowFilter hook failed, SkyGlowStyle has no effect");
 		PsSetPixelShader_hook = safetyhook::create_inline(Module::exe_ptr(PsSetPixelShader_Addr), PsSetPixelShader_dest);
 
-		if (!GlowInit_hook || !ClearBuffer_hook || !MakeReduceBuff_hook
-			|| !GlowRelease_hook || !BlurGlowImage_hook || !PsSetPixelShader_hook)
+		if (!GlowInit_hook || !MakeReduceBuff_hook || !GlowRelease_hook || !BlurGlowImage_hook
+			|| !ClearBuffer_hook || !PsSetPixelShader_hook)
 			return false;
 
 		// Mid hook rather than inline: vsSetMaterial is __usercall, and the
@@ -770,7 +1245,7 @@ public:
 
 		// Release before patching the enabled byte, so it frees resources if needed
 		GlowRelease_dest();
-		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(Settings::SkyGlowFactor > 0 ? 1 : 0));
+		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(Settings::SkyGlowFactor.get() > 0 ? 1 : 0));
 		GlowInit_dest();
 	}
 
