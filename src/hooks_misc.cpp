@@ -5,6 +5,7 @@
 #include "plugin.hpp"
 #include "game_addrs.hpp"
 #include <random>
+#include <cmath>
 #include "upnp.hpp"
 #include <WinSock2.h>
 #include <fstream>
@@ -32,8 +33,7 @@ namespace Settings
 	Setting<bool> ShowOutRunMilesOnMenu{ "Misc", "ShowOutRunMilesOnMenu", true,
 		"Changes the \"Not Signed In\" text to also display number of OutRun miles." };
 	Setting<bool> AllowCharacterSelection{ "Misc", "AllowCharacterSelection", false,
-		"Allows character model to be changed on the Edit License screen. Alternate models have issues: girls will likely "
-		"crash the game when going in-game, and guys besides Alberto may have modelling issues." };
+		"Allows character model to be changed on the Edit License screen. Guys besides Alberto may have modelling issues." };
 	Setting<bool> RandomHighwayAnimSets{ "Misc", "RandomHighwayAnimSets", false,
 		"Allows game to pick highway animations from other game modes at random, instead of just the one being played." };
 	Setting<bool> ProtectLoginData{ "Misc", "ProtectLoginData", true,
@@ -327,6 +327,317 @@ public:
 	static AllowCharacterSelection instance;
 };
 AllowCharacterSelection AllowCharacterSelection::instance;
+
+static uintptr_t am2mUnfoldFcv_Addr = 0;
+
+// am2mUnfoldFcv(fcv@<ebx>, mask@<eax>, work@<edx>) reads one fcurve from the work's
+// fcv_cursor when mask is non-zero, else clears its key count
+static __declspec(naked) void am2mUnfoldFcv(void* /*fcv*/, int /*mask*/, void* /*work*/)
+{
+	__asm
+	{
+		push ebx
+		mov  ebx, [esp + 8]
+		mov  eax, [esp + 12]
+		mov  edx, [esp + 16]
+		mov  ecx, am2mUnfoldFcv_Addr
+		call ecx
+		pop  ebx
+		ret
+	}
+}
+
+// Every in-car driving motion is authored on the male driver skeleton (bone set 3 of
+// Common\bone.bin), and the girls' in-car models use bone set 2. UnfoldMdata binds a
+// motion's channels to the playing skeleton by bone index alone, so on a girl the male
+// channels land on unrelated bones and her limbs get pulled across the car. The two
+// sets hold the same joints in a different order, so this rebinds each channel by bone
+// name whenever a motion plays on a skeleton other than the one it was authored on.
+class FixDriverMotionRetarget : public Hook
+{
+	// Fields of ST_AM2MWORK, the per character motion state
+	static constexpr int Work_BoneSet = 0x8;        // the playing motion's bone set
+	static constexpr int Work_BoneCount = 0x10;     // int16, bones in the playing skeleton
+	static constexpr int Work_Flags = 0x16;         // uint16, bit 1: channel keys are u16 pairs
+	static constexpr int Work_Kdata = 0x18;         // the playing skeleton's kdata array
+	static constexpr int Work_ChanKeysWide = 0x38;
+	static constexpr int Work_ChanKeysByte = 0x3C;
+
+	// KinematicChain, one per bone, holds the bone's 9 fcurves (AM2Mfcvkey) from 0x48
+	static constexpr int Chain_Size = 0x350;
+	static constexpr int Chain_Fcv = 0x48;
+	static constexpr int Fcv_Size = 0x48;
+
+	// Channel mask bit for each of the 9 fcurves, in the order UnfoldMdata reads them
+	static constexpr uint16_t ChannelBits[9] = { 0x20, 0x10, 0x08, 0x04, 0x02, 0x01, 0x100, 0x80, 0x40 };
+
+	// ST_BoneData, one per bone set at the start of bone.bin; kdata records are 0x38 bytes
+	// and start with the offset of the bone's name. All offsets are from the file start.
+	struct BoneData
+	{
+		uint16_t unk_0;
+		uint16_t bone_count;
+		uint32_t unk_4;
+		uint32_t kdata_off;
+		uint32_t unk_C;
+	};
+	static constexpr int Kdata_Size = 0x38;
+	static constexpr int MaxBoneSets = 32;
+
+	inline static BoneData** bonedata = nullptr;
+
+	// Kdata fields: rest rotation xyz in radians, and the bone's child count
+	static constexpr int Kdata_RestRotate = 0x18;
+	static constexpr int Kdata_ChildCount = 0x30;
+
+	// For each bone of the motion's set: its index in the playing set or -1, and whether
+	// its rotation channels are left out. Skinning helpers at the end of a chain can sit
+	// on axes turned half a turn from their counterpart (SUNE_R rests at rx = pi on the
+	// girls' rig and 0 on the male one), and angles keyed for one rig twist the other's
+	// helper around, pulling polygons out of the mesh. Those keep the playing rig's rest
+	// rotation, as they do in that rig's own motions.
+	struct Remap
+	{
+		std::vector<int16_t> dst;
+		std::vector<uint8_t> keepRestRotation;
+	};
+	inline static Remap remap[MaxBoneSets][MaxBoneSets];
+	inline static bool remapBuilt[MaxBoneSets][MaxBoneSets] = {};
+
+	static int bone_set_count()
+	{
+		int count = int((*bonedata)->kdata_off / sizeof(BoneData));
+		return count < MaxBoneSets ? count : MaxBoneSets;
+	}
+
+	static const uint8_t* bone_kdata(int set, int bone)
+	{
+		auto* base = reinterpret_cast<const uint8_t*>(*bonedata);
+		return base + (*bonedata)[set].kdata_off + bone * Kdata_Size;
+	}
+
+	static const char* bone_name(int set, int bone)
+	{
+		auto* base = reinterpret_cast<const uint8_t*>(*bonedata);
+		return reinterpret_cast<const char*>(base + *reinterpret_cast<const uint32_t*>(bone_kdata(set, bone)));
+	}
+
+	static bool rest_axes_differ(int src, int s, int dst, int d)
+	{
+		if (*reinterpret_cast<const uint32_t*>(bone_kdata(dst, d) + Kdata_ChildCount) != 0)
+			return false;
+
+		auto* srcRot = reinterpret_cast<const float*>(bone_kdata(src, s) + Kdata_RestRotate);
+		auto* dstRot = reinterpret_cast<const float*>(bone_kdata(dst, d) + Kdata_RestRotate);
+		for (int i = 0; i < 3; i++)
+			if (fabsf(srcRot[i] - dstRot[i]) > 1.5708f)
+				return true;
+		return false;
+	}
+
+	// The playing skeleton's set, found from the kdata array the work was set up with
+	static int skeleton_set(const uint8_t* work)
+	{
+		auto* kdata = *reinterpret_cast<const uint8_t* const*>(work + Work_Kdata);
+		auto* base = reinterpret_cast<const uint8_t*>(*bonedata);
+		for (int set = 0; set < bone_set_count(); set++)
+			if (base + (*bonedata)[set].kdata_off == kdata)
+				return set;
+		return -1;
+	}
+
+	// Empty when every bone keeps its index, which leaves the motion to the game's own code
+	static const Remap& get_remap(int src, int dst)
+	{
+		auto& map = remap[src][dst];
+		if (remapBuilt[src][dst])
+			return map;
+		remapBuilt[src][dst] = true;
+
+		int srcCount = (*bonedata)[src].bone_count;
+		int dstCount = (*bonedata)[dst].bone_count;
+		bool identity = srcCount <= dstCount;
+		int matched = 0;
+		int restKept = 0;
+
+		map.dst.assign(srcCount, -1);
+		map.keepRestRotation.assign(srcCount, 0);
+		for (int s = 0; s < srcCount; s++)
+		{
+			const char* name = bone_name(src, s);
+			for (int d = 0; d < dstCount; d++)
+			{
+				if (strcmp(name, bone_name(dst, d)) == 0)
+				{
+					map.dst[s] = int16_t(d);
+					matched++;
+					if (rest_axes_differ(src, s, dst, d))
+					{
+						map.keepRestRotation[s] = 1;
+						restKept++;
+					}
+					break;
+				}
+			}
+			if (map.dst[s] != s)
+				identity = false;
+		}
+
+		spdlog::info("FixDriverMotionRetarget: bone set {} -> {}, {} of {} bones matched by name, {} kept at rest rotation{}",
+			src, dst, matched, srcCount, restKept, identity ? ", same layout" : "");
+
+		if (identity)
+		{
+			map.dst.clear();
+			map.keepRestRotation.clear();
+		}
+		return map;
+	}
+
+	// The male driver rig's unused models (CHR_DR_S00, CHR_DR_W00) model their trousers
+	// as thigh stubs, seated and ending under the dash, with no lower legs. Most of each
+	// stub is weighted to the hips (kosi), but a few vertices at the knee end are weighted
+	// to momo_*_jnt or sune_*_jnt, and their inverse bind matrices are for a standing
+	// pose whose knee sits half a metre behind where the stub ends. Once the leg swings
+	// forward those vertices rise above the hips and stretch the stub into spikes.
+	// Pointing those parts' leg bones at the hips draws each stub as it was modelled.
+	static constexpr int16_t BoneKosi = 36;
+	static constexpr int16_t LegBones[] = { 39, 40, 46, 47 }; // momo_l_jnt, sune_l_jnt, momo_r_jnt, sune_r_jnt
+	static constexpr int MaleDriverChrsets[] = { ChrSet::CHR_DR_W00, ChrSet::CHR_DR_S00 };
+
+	// ST_Rd_chara_tbl: +0x4 int16 count of vertex blend parts, +0xC their array. Each
+	// part is 20 bytes: +0x2 int16 bone count, +0x4 int16 bone indices, +0x10 object id.
+	static void pin_leg_parts_to_hips(uint8_t* table)
+	{
+		int partCount = *reinterpret_cast<int16_t*>(table + 0x4);
+		auto* parts = *reinterpret_cast<uint8_t**>(table + 0xC);
+		if (!parts)
+			return;
+
+		int pinned = 0;
+		for (int p = 0; p < partCount; p++)
+		{
+			uint8_t* part = parts + p * 20;
+			int boneCount = *reinterpret_cast<int16_t*>(part + 0x2);
+			auto* bones = reinterpret_cast<int16_t*>(part + 0x4);
+			for (int b = 0; b < boneCount && b < 6; b++)
+			{
+				for (int16_t leg : LegBones)
+				{
+					if (bones[b] == leg)
+					{
+						bones[b] = BoneKosi;
+						pinned++;
+					}
+				}
+			}
+		}
+		if (pinned)
+			spdlog::info("FixDriverMotionRetarget: pinned {} leg bone references to the hips", pinned);
+	}
+
+	inline static uintptr_t* rd_chara_tbl = nullptr;
+	inline static SafetyHookInline MakeRobDataTable2_hook = {};
+	static void __stdcall MakeRobDataTable2_dest()
+	{
+		MakeRobDataTable2_hook.stdcall();
+		for (int chrset : MaleDriverChrsets)
+			if (rd_chara_tbl[chrset])
+				pin_leg_parts_to_hips(reinterpret_cast<uint8_t*>(rd_chara_tbl[chrset]));
+	}
+
+	inline static SafetyHookInline UnfoldMdata_hook = {};
+	static void __cdecl UnfoldMdata_dest(uint8_t* work, uint8_t* chain)
+	{
+		int motSet = *reinterpret_cast<int*>(work + Work_BoneSet);
+		int skelSet = skeleton_set(work);
+		if (skelSet < 0 || motSet == skelSet || motSet < 0 || motSet >= bone_set_count())
+		{
+			UnfoldMdata_hook.ccall(work, chain);
+			return;
+		}
+
+		const auto& map = get_remap(motSet, skelSet);
+		if (map.dst.empty())
+		{
+			UnfoldMdata_hook.ccall(work, chain);
+			return;
+		}
+
+		// Bones with no counterpart in the motion keep their rest pose
+		int dstCount = *reinterpret_cast<int16_t*>(work + Work_BoneCount);
+		for (int d = 0; d < dstCount; d++)
+			for (int c = 0; c < 9; c++)
+				am2mUnfoldFcv(chain + d * Chain_Size + Chain_Fcv + c * Fcv_Size, 0, work);
+
+		// The fcurve stream is stored in the motion's own bone order, so walk the source
+		// skeleton in that order. Channels for bones the target lacks are read into a
+		// scratch fcurve to keep the stream position right, as are channels left out.
+		alignas(4) uint8_t scratch[Fcv_Size];
+
+		bool wide = (*reinterpret_cast<uint16_t*>(work + Work_Flags) & 2) != 0;
+		auto* keysWide = *reinterpret_cast<uint16_t**>(work + Work_ChanKeysWide);
+		auto* keysByte = *reinterpret_cast<uint8_t**>(work + Work_ChanKeysByte);
+
+		int srcCount = int(map.dst.size());
+		for (int s = 0; s < srcCount; s++)
+		{
+			uint16_t mask = 0;
+			if (wide && keysWide[0] == s)
+			{
+				mask = keysWide[1];
+				keysWide += 2;
+			}
+			else if (!wide && keysByte[0] == s)
+			{
+				mask = keysByte[1];
+				keysByte += 2;
+			}
+			if (!mask)
+				continue;
+
+			int d = map.dst[s];
+			for (int c = 0; c < 9; c++)
+			{
+				if (!(mask & ChannelBits[c]))
+					continue;
+				bool isRotation = c >= 3 && c <= 5;
+				bool keep = d >= 0 && !(isRotation && map.keepRestRotation[s]);
+				void* fcv = keep ? chain + d * Chain_Size + Chain_Fcv + c * Fcv_Size : scratch;
+				am2mUnfoldFcv(fcv, mask & ChannelBits[c], work);
+			}
+		}
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "FixDriverMotionRetarget";
+	}
+
+	bool validate() override
+	{
+		return Settings::AllowCharacterSelection;
+	}
+
+	bool apply() override
+	{
+		bonedata = Module::exe_ptr<BoneData*>(0x44D974);
+		am2mUnfoldFcv_Addr = reinterpret_cast<uintptr_t>(Module::exe_ptr(0x122EE0));
+
+		constexpr int UnfoldMdata_Addr = 0x122F70;
+		UnfoldMdata_hook = safetyhook::create_inline(Module::exe_ptr(UnfoldMdata_Addr), UnfoldMdata_dest);
+
+		rd_chara_tbl = Module::exe_ptr<uintptr_t>(0x42F388);
+		constexpr int MakeRobDataTable2_Addr = 0x88B80;
+		MakeRobDataTable2_hook = safetyhook::create_inline(Module::exe_ptr(MakeRobDataTable2_Addr), MakeRobDataTable2_dest);
+
+		return !!UnfoldMdata_hook;
+	}
+
+	static FixDriverMotionRetarget instance;
+};
+FixDriverMotionRetarget FixDriverMotionRetarget::instance;
 
 class DefaultManualTransmission : public Hook
 {
