@@ -701,6 +701,44 @@ class RestoreSkyGlow : public Hook
 		return result;
 	}
 
+	// (6) The glow extract (ps_1_1 bytecode the game creates at InitFilter) keeps a texel
+	// when dot(alpha * (2 * colour - 1) - (2 * c0 - 1), 2 * c1 - 1) >= 0, c1 being the
+	// stage's colour direction. On the NV2A the dot product feeds the test. The PC
+	// bytecode computes it with dp3_x2 r1.xyz and co-issues the test,
+	// add r0.w, -r1.z, c7.w, in the same slot; co-issued instructions read their
+	// sources before either writes, so the test reads the r1.z of the step before,
+	// alpha * (2 * blue - 1) - (2 * c0.b - 1): blue alone instead of the direction.
+	// Where the direction is roughly neutral (Sunny Beach) that is close enough; where
+	// it is warm (National Park's (1, 1, -1): autumn leaves, clouds) it keeps the blue
+	// sky and drops what should glow, and the stage loses its glow. Measured against
+	// the game's own extract output: the "reads the old r1.z" model matches it.
+	//
+	// The fix moves the mask step, sub_x4_sat r1.xyz, t0.w, c2, from the end to just
+	// after the dp3 and co-issues the test with it instead: the test then reads r1.z
+	// after the dp3 (the dot) and before the mask step overwrites it. Same eight
+	// arithmetic slots, the ps_1_1 limit (a ninth, as in letting the test run on its
+	// own, makes CreatePixelShader fail and the extract runs with no shader: the whole
+	// frame glows). Tokens 29-54 of the bytecode, before and after:
+	static constexpr int GlowExtract_Bytecode_Addr = 0x222348;
+	static constexpr int GlowExtract_First = 29;
+	static constexpr uint32_t GlowExtract_Original[] = {
+		0x00000008, 0x81070001, 0x80E40001, 0x84E40000,             // dp3_x2 r1.xyz, r1, r0_bx2
+		0x40000002, 0x80080000, 0x81AA0001, 0xA0FF0007,             // + add r0.w, -r1.z, c7.w
+		0x00000050, 0x80070000, 0x80FF0000, 0xA0FF0006, 0xB0E40000, // cnd r0.xyz, r0.w, c6.w, t0
+		0x40000050, 0x80080000, 0x80FF0000, 0xA0E40006, 0xA0FF0007, // + cnd r0.w, r0.w, c6, c7.w
+		0x00000003, 0x82170001, 0xB0FF0000, 0xA0E40002,             // sub_x4_sat r1.xyz, t0.w, c2
+		0x00000003, 0x80070000, 0x80E40000, 0x86E40001,             // sub r0.xyz, r0, 1-r1
+	};
+	static constexpr uint32_t GlowExtract_Fixed[] = {
+		0x00000008, 0x81070001, 0x80E40001, 0x84E40000,             // dp3_x2 r1.xyz, r1, r0_bx2
+		0x00000003, 0x82170001, 0xB0FF0000, 0xA0E40002,             // sub_x4_sat r1.xyz, t0.w, c2
+		0x40000002, 0x80080000, 0x81AA0001, 0xA0FF0007,             // + add r0.w, -r1.z, c7.w
+		0x00000050, 0x80070000, 0x80FF0000, 0xA0FF0006, 0xB0E40000, // cnd r0.xyz, r0.w, c6.w, t0
+		0x40000050, 0x80080000, 0x80FF0000, 0xA0E40006, 0xA0FF0007, // + cnd r0.w, r0.w, c6, c7.w
+		0x00000003, 0x80070000, 0x80E40000, 0x86E40001,             // sub r0.xyz, r0, 1-r1
+	};
+	static_assert(sizeof(GlowExtract_Original) == sizeof(GlowExtract_Fixed));
+
 public:
 	std::string_view description() override
 	{
@@ -727,6 +765,20 @@ public:
 			Memory::VP::Patch(Module::exe_ptr<uint32_t>(addr), uint32_t(1));
 
 		Memory::VP::Patch(Module::exe_ptr(MaterialKeepsAlpha_Addr), { 0x30, 0xC0 }); // and al, 1 -> xor al, al
+
+		// (6) Extract shader co-issue: see GlowExtract_* above.
+		{
+			uint32_t* code = Module::exe_ptr<uint32_t>(GlowExtract_Bytecode_Addr) + GlowExtract_First;
+			if (memcmp(code, GlowExtract_Original, sizeof(GlowExtract_Original)) != 0)
+				spdlog::warn("RestoreSkyGlow: glow extract shader not as expected, colour test left as is");
+			else
+			{
+				DWORD old;
+				VirtualProtect(code, sizeof(GlowExtract_Fixed), PAGE_EXECUTE_READWRITE, &old);
+				memcpy(code, GlowExtract_Fixed, sizeof(GlowExtract_Fixed));
+				VirtualProtect(code, sizeof(GlowExtract_Fixed), old, &old);
+			}
+		}
 
 		// jz over the one time setup, six bytes.
 		Memory::VP::Nop(Module::exe_ptr(InitFilter_EnabledCheck_Addr), 6);
