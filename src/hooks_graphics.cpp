@@ -5,6 +5,9 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <set>
+#include <bit>
+#include <cstddef>
 #include "shaders/brightness_ramp_ps.h"
 
 namespace Settings
@@ -17,9 +20,6 @@ namespace Settings
 		"Likely not console-accurate, but can help reduce the aliasing with Factor = 4 or higher." };
 	Setting<bool> RestoreXboxBrightness{ "Graphics", "RestoreXboxBrightness", false,
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
-	Setting<float> Brightness{ "Graphics", "Brightness", 1.0f,
-		"Brightness option from the Xbox releases, applied the same way through a gamma ramp. "
-		"1.0 leaves the picture unchanged, lower darkens, higher brightens.", Range<float>{ 0.5f, 1.5f } };
 
 	Setting<bool> UseHiDefCharacters{ "Graphics", "UseHiDefCharacters", true,
 		"Forces hi-def versions of Alberto/Jennifer/Clarissa during gameplay." };
@@ -1399,15 +1399,49 @@ public:
 };
 VSyncOverride VSyncOverride::instance;
 
-// The Xbox releases apply their brightness option through the hardware gamma ramp,
-// a 256 entry table each 8-bit channel goes through on its way to the display. The
-// PC port dropped the option along with the ramp, and a D3D9 ramp only works in
-// exclusive fullscreen anyway, so the finished frame goes through the same table in
-// a pixel shader instead. Point sampling keeps every channel on its own table entry,
-// so the result matches the console's ramp value for value.
+// Brightness option from the Xbox versions.
 //
-// It runs from the overlay's EndScene hook, after the game and its UI have drawn and
-// before the overlay itself, which the console ramp would never have touched.
+// Xbox applies brightness with the hardware gamma ramp, a 256 entry lookup table per
+// colour channel. PC has no ramp (D3D9 only supports one in exclusive fullscreen), so
+// devs seemed to have removed the option entirely.
+// 
+// We restore it by copying the finished frame and drawing it back through the same table in a pixel
+// shader. Point sampling makes every pixel land on exactly one table entry, so the
+// output matches the Xbox ramp.
+//
+// Runs from the overlay's EndScene hook: after the game's UI, before the overlay.
+// 
+// Brightness is stored in the license at offset 0xC0, same as Xbox. PC never reads
+// this field, but the license init (sub_4471A0) still sets it to the Xbox default of
+// 0.5, so every license already has a valid value.
+//
+// The stored value is master - 0.5: 0.5 is neutral (1.0), and the 11 slider steps
+// cover 0 to 10/9. Anything outside that range is treated as neutral.
+namespace LicenseBrightness
+{
+	constexpr int Value_Addr = 0x3C24A0;     // g_Sumo_PlayerName + 0xC0, the loaded license
+	constexpr int DirtyFlags_Addr = 0x3C27D4; // bit 1 has the front end save the license
+	constexpr float Offset = 0.5f;
+	constexpr float StoredMax = 10.0f / 9.0f;
+	constexpr float Neutral = 1.0f;
+
+	// The gamma ramp master, 0.5 to 1.611.
+	float Get()
+	{
+		const float stored = *Module::exe_ptr<float>(Value_Addr);
+		return (stored >= 0.0f && stored <= StoredMax) ? stored + Offset : Neutral;
+	}
+
+	void Set(float master)
+	{
+		*Module::exe_ptr<float>(Value_Addr) = std::clamp(master - Offset, 0.0f, StoredMax);
+	}
+
+	void MarkForSave()
+	{
+		*Module::exe_ptr<uint32_t>(DirtyFlags_Addr) |= 2;
+	}
+}
 
 namespace BrightnessRamp
 {
@@ -1417,17 +1451,32 @@ namespace BrightnessRamp
 	IDirect3DStateBlock9* State = nullptr;
 	float RampMaster = 0.0f;
 
+	// Only log each failure once into log file.
+	void LogFailure(const char* step, HRESULT hr)
+	{
+		static std::set<std::string> logged;
+		if (logged.insert(step).second)
+			spdlog::error("BrightnessRamp: {} failed ({:08x}), brightness left unchanged", step, uint32_t(hr));
+	}
+
 	// Xbox C2C builds the ramp (sub_1A990) from { master, red, green, blue } as
 	// pow(i / 255, 1 / (master * channel)), clamped and rounded to 8 bits. The
 	// channel factors are always 1 there, so one curve serves all three.
 	bool BuildRamp(IDirect3DDevice9* device, float master)
 	{
-		if (!Ramp && FAILED(device->CreateTexture(256, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &Ramp, nullptr)))
+		HRESULT hr;
+		if (!Ramp && FAILED(hr = device->CreateTexture(256, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &Ramp, nullptr)))
+		{
+			LogFailure("creating the ramp texture", hr);
 			return false;
+		}
 
 		D3DLOCKED_RECT locked;
-		if (FAILED(Ramp->LockRect(0, &locked, nullptr, 0)))
+		if (FAILED(hr = Ramp->LockRect(0, &locked, nullptr, 0)))
+		{
+			LogFailure("locking the ramp texture", hr);
 			return false;
+		}
 
 		// Kept in the same float/double mix as the console code, so values that land
 		// near a rounding boundary round the same way.
@@ -1449,7 +1498,7 @@ namespace BrightnessRamp
 
 	void Apply()
 	{
-		const float master = std::clamp(Settings::Brightness.get(), 0.5f, 1.5f);
+		const float master = LicenseBrightness::Get();
 		if (master == 1.0f)
 			return;
 
@@ -1457,14 +1506,21 @@ namespace BrightnessRamp
 		if (!device)
 			return;
 
-		if (!Shader && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(BrightnessRampPS), &Shader)))
+		HRESULT hr;
+		if (!Shader && FAILED(hr = device->CreatePixelShader(reinterpret_cast<const DWORD*>(BrightnessRampPS), &Shader)))
+		{
+			LogFailure("creating the pixel shader", hr);
 			return;
+		}
 		if (RampMaster != master && !BuildRamp(device, master))
 			return;
 
 		IDirect3DSurface9* back = nullptr;
-		if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
+		if (FAILED(hr = device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
+		{
+			LogFailure("getting the back buffer", hr);
 			return;
+		}
 
 		D3DSURFACE_DESC desc;
 		back->GetDesc(&desc);
@@ -1478,22 +1534,30 @@ namespace BrightnessRamp
 				FrameCopy = nullptr;
 			}
 		}
-		if (!FrameCopy && FAILED(device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+		if (!FrameCopy && FAILED(hr = device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
 			desc.Format, D3DPOOL_DEFAULT, &FrameCopy, nullptr)))
 		{
+			LogFailure("creating the frame copy", hr);
 			back->Release();
 			return;
 		}
-		if (!State && FAILED(device->CreateStateBlock(D3DSBT_ALL, &State)))
+		if (!State && FAILED(hr = device->CreateStateBlock(D3DSBT_ALL, &State)))
 		{
+			LogFailure("creating the state block", hr);
 			back->Release();
 			return;
 		}
 
 		IDirect3DSurface9* copy = nullptr;
 		FrameCopy->GetSurfaceLevel(0, &copy);
-		device->StretchRect(back, nullptr, copy, nullptr, D3DTEXF_POINT);
+		hr = device->StretchRect(back, nullptr, copy, nullptr, D3DTEXF_POINT);
 		copy->Release();
+		if (FAILED(hr))
+		{
+			LogFailure("copying the back buffer", hr);
+			back->Release();
+			return;
+		}
 
 		// The game keeps its own copies of device state and skips setting anything it
 		// believes is already set, so everything changed here has to go back exactly.
@@ -1522,6 +1586,11 @@ namespace BrightnessRamp
 		device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
 		device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
 
+		// The game routes stage 0 texture coordinates through texgen and transforms for
+		// some materials; the quad's own coordinates have to reach the shader as is.
+		device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+		device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+
 		device->SetTexture(0, FrameCopy);
 		device->SetTexture(1, Ramp);
 		for (DWORD s = 0; s < 2; s++)
@@ -1546,7 +1615,19 @@ namespace BrightnessRamp
 			{ -0.5f, h,     0.0f, 1.0f, 0.0f, 1.0f },
 			{ w,     h,     0.0f, 1.0f, 1.0f, 1.0f },
 		};
-		device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+		hr = device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+		if (FAILED(hr))
+			LogFailure("drawing the quad", hr);
+		else
+		{
+			static float loggedMaster = 0.0f;
+			if (loggedMaster != master)
+			{
+				loggedMaster = master;
+				spdlog::info("BrightnessRamp: applying brightness {:.3f} to {}x{} back buffer (format {})",
+					master, desc.Width, desc.Height, int(desc.Format));
+			}
+		}
 
 		// Render target first: setting it resets the viewport, which the state block
 		// then puts back.
@@ -1584,3 +1665,324 @@ void BrightnessRamp_Release()
 {
 	BrightnessRamp::Release();
 }
+
+// Parts of the pause / options menu (SumoPauseMenu) the brightness row uses. The
+// member functions call the game's own methods, all __thiscall.
+
+// The menu's list of item labels; the selected row is what the input handlers read.
+struct SumoMenuList
+{
+	int selectedRow_0;
+	int itemCount_4;
+
+	int AddItem(int item) { return Module::fn_ptr<int(__thiscall*)(SumoMenuList*, int)>(0x8E390)(this, item); }
+	void Update() { Module::fn_ptr<char(__thiscall*)(SumoMenuList*)>(0x8DDA0)(this); }
+	void SelectPrev() { Module::fn_ptr<int(__thiscall*)(SumoMenuList*, int)>(0x8DC10)(this, 1); }
+	void SelectNext() { Module::fn_ptr<int(__thiscall*)(SumoMenuList*, int)>(0x8DC60)(this, 1); }
+};
+
+// An on / off option and the sprites showing its value.
+struct SumoOptionToggle
+{
+	uint8_t unk_0[0x18];
+
+	void Left() { Module::fn_ptr<char(__thiscall*)(SumoOptionToggle*)>(0x46050)(this); }
+	void Right() { Module::fn_ptr<char(__thiscall*)(SumoOptionToggle*)>(0x46010)(this); }
+};
+static_assert(sizeof(SumoOptionToggle) == 0x18);
+
+// A stepped slider. Its sprite is entry min + value of spriteTable, re-added each
+// animation cycle by UpdateSprite, so it stops drawing once that stops being called.
+struct SumoOptionSlider
+{
+	const void* spriteTable_0;
+	uint8_t sprite_4[0xA0]; // SumoSprite
+	int min_A4;
+	int max_A8;
+	int value_AC;
+	int range_B0;
+	float x_B4;
+	float y_B8;
+	int priority_BC;
+
+	// The game passes the position as the raw bits of the floats.
+	void Init(const void* table, int min, int max, float x, float y, int priority)
+	{
+		Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*, const void*, int, int, int, int, int)>(0x46340)(
+			this, table, min, max, std::bit_cast<int>(x), std::bit_cast<int>(y), priority);
+	}
+	void SetValue(int value) { Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*, int)>(0x46430)(this, value); }
+	int Value() { return Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*)>(0x46420)(this); }
+	void Left() { Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*)>(0x46A20)(this); }
+	void Right() { Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*)>(0x469F0)(this); }
+	void UpdateSprite() { Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*)>(0x469C0)(this); }
+	void ClearSprite() { Module::fn_ptr<void(__thiscall*)(SumoOptionSlider*)>(0xC5440)(this); }
+
+	// The left / right arrows, shown while the value can still move that way.
+	void DrawArrows(int x, int y, int width)
+	{
+		Module::fn_ptr<int(__thiscall*)(SumoOptionSlider*, int, int, int)>(0x463A0)(this, x, y, width);
+	}
+};
+static_assert(sizeof(SumoOptionSlider) == 0xC0);
+static_assert(offsetof(SumoOptionSlider, min_A4) == 0xA4);
+static_assert(offsetof(SumoOptionSlider, priority_BC) == 0xBC);
+
+// What a page's input handler gets back from ReadAction.
+enum class SumoMenuAction
+{
+	Back,
+	Accept,
+	Up,
+	Left,
+	Down,
+	Right,
+};
+
+struct SumoPauseMenu
+{
+	void** vftable_0;
+	uint8_t unk_4[0x30];
+	SumoMenuList menu_34;
+	uint8_t unk_3C[0x6DC - 0x3C];
+	SumoOptionToggle optionToggles_6DC[4]; // the options page's four toggles
+	uint8_t unk_73C[0x7FC - 0x73C];
+	SumoOptionSlider volumeSliders_7FC[2]; // only in use while the volume page is open
+	uint8_t unk_97C[0x9AC - 0x97C];
+	int state_9AC;
+	int transition_9B0;
+	int subState_9B4;
+
+	SumoMenuAction ReadAction()
+	{
+		using ReadActionFn = int(__thiscall*)(SumoPauseMenu*, int);
+		return SumoMenuAction(reinterpret_cast<ReadActionFn>(vftable_0[5])(this, 1));
+	}
+
+	// Writes the options page's toggles to the license.
+	void SaveOptionToggles() { Module::fn_ptr<int(__thiscall*)(SumoPauseMenu*)>(0xD76F0)(this); }
+};
+static_assert(offsetof(SumoPauseMenu, menu_34) == 0x34);
+static_assert(offsetof(SumoPauseMenu, optionToggles_6DC) == 0x6DC);
+static_assert(offsetof(SumoPauseMenu, volumeSliders_7FC) == 0x7FC);
+static_assert(offsetof(SumoPauseMenu, state_9AC) == 0x9AC);
+static_assert(offsetof(SumoPauseMenu, subState_9B4) == 0x9B4);
+
+// Restores the brightness row the PC port removed from the options page of the
+// pause / options menu (SumoPauseMenu state 4). The Xbox C2C page has it as the
+// first row: a slider of eleven steps above the four toggles, setting the gamma
+// ramp master to step / 9 + 0.5. The PC page is the same page with that row taken
+// out, and everything it used is still in the PC build: the slider widget and its
+// sprites drive the volume page, and the row's label is frame 0 of the same
+// sprite bank the other option labels come from.
+//
+// The row is put back the way the Xbox has it: its label is added as the first
+// menu item, the slider is drawn on the first value row with the toggles moved
+// one row down, and the page's input handler is replaced with the Xbox logic for
+// five rows. The value is kept in the license, as on the Xbox.
+class RestoreBrightnessOption : public Hook
+{
+	// The options page builds its menu from the shared option item table. That
+	// table has 43 entries on PC (Xbox items 15 to 17 removed), so a copy with the
+	// brightness label appended is handed to the options page only.
+	static constexpr int OptionItemTable_Addr = 0x1CBF10;
+	static constexpr int OptionItemTable_Count = 43;
+	static constexpr int SliderSpriteTable_Addr = 0x1CC048; // bank 0x2C00F8 frames 0 - 10
+	static constexpr int OptionsSetup_TablePush_Addr = 0xD74B5;
+	static constexpr int OptionsSetup_ItemLoop_Addr = 0xD751B;
+	static constexpr int OptionsDraw_Addr = 0xD60C0;
+	static constexpr int OptionsInput_Addr = 0xD86F0;
+	static constexpr int PageClose_Addr = 0xD6090;
+
+	struct OptionItem { uint32_t spriteId, frameFirst, frameLast; };
+	inline static OptionItem ItemTable[OptionItemTable_Count + 1];
+	static constexpr int BrightnessItem = OptionItemTable_Count;
+	static constexpr OptionItem BrightnessLabel = { 0x2C00F4, 0, 0 };
+
+	// Layout values the menu code reads from globals: the menu origin, where the
+	// Xbox places its slider, and the value column the toggles are drawn in.
+	static constexpr int MenuOriginX_Addr = 0x292BBC;
+	static constexpr int MenuOriginY_Addr = 0x292BC0;
+	static constexpr int MenuPriority_Addr = 0x292B30;
+	static constexpr int ValueColumnX_Addr = 0x292BE4;
+	static constexpr int ValueColumnY_Addr = 0x292BE8;
+	static constexpr int RowHeight = 16;
+	static constexpr int ValueColumnWidth = 151;
+
+	static constexpr int StateOptionsClosing = 5;
+	static constexpr int EventStepInRace = 3;  // SumoFrontEnd::event_step_218 while paused in a race
+	static constexpr int FrontEnd_EventStep_Offset = 0x218;
+	static constexpr int SliderSteps = 10;
+
+	inline static float ValueOnOpen = 1.0f;
+
+	// The volume page's first slider is only used while that page is open, so the
+	// options page borrows it.
+	static SumoOptionSlider& BrightnessSlider(SumoPauseMenu* page) { return page->volumeSliders_7FC[0]; }
+
+	static int StepFromValue(float master)
+	{
+		// The Xbox truncates, so the neutral 1.0 shows as step 4 until it is moved.
+		return std::clamp(int((master - 0.5f) * 9.0f + 0.001f), 0, SliderSteps);
+	}
+
+	static float ValueFromStep(int step)
+	{
+		return float(step) * 0.11111111f + 0.5f;
+	}
+
+	static int EventStep()
+	{
+		uint8_t* frontEnd = static_cast<uint8_t*>(Game::SumoFrontEnd_singleton());
+		return *reinterpret_cast<int*>(frontEnd + FrontEnd_EventStep_Offset);
+	}
+
+	// Options page setup, at the start of its item loop: the brightness label goes
+	// in before the toggles' labels, and the slider is set up as the Xbox does it.
+	inline static SafetyHookMid SetupHook{};
+	static void Setup_dest(SafetyHookContext& ctx)
+	{
+		auto* page = reinterpret_cast<SumoPauseMenu*>(ctx.esi);
+		page->menu_34.AddItem(BrightnessItem);
+
+		SumoOptionSlider& slider = BrightnessSlider(page);
+		slider.Init(Module::exe_ptr(SliderSpriteTable_Addr), 0, SliderSteps,
+			*Module::exe_ptr<float>(MenuOriginX_Addr), *Module::exe_ptr<float>(MenuOriginY_Addr),
+			*Module::exe_ptr<int>(MenuPriority_Addr));
+
+		ValueOnOpen = LicenseBrightness::Get();
+		slider.SetValue(StepFromValue(ValueOnOpen));
+	}
+
+	// The page close function the options page shares with the top level pages
+	// only closes the menu. The volume page clears its slider sprites when it
+	// closes, so the borrowed slider is cleared here the same way once the options
+	// page is the one closing; otherwise it stays on screen on the page after.
+	inline static SafetyHookMid PageCloseHook{};
+	static void PageClose_dest(SafetyHookContext& ctx)
+	{
+		auto* page = reinterpret_cast<SumoPauseMenu*>(ctx.ecx);
+		if (page->state_9AC == StateOptionsClosing)
+			BrightnessSlider(page).ClearSprite();
+	}
+
+	// Draws the brightness row on the first value row, then the original rows with
+	// the value column one row lower. Every row the original draws is placed from
+	// that one global, and it only matters for the duration of this call.
+	inline static SafetyHookInline DrawHook{};
+	static void __fastcall Draw_dest(SumoPauseMenu* page, void*)
+	{
+		float* valueY = Module::exe_ptr<float>(ValueColumnY_Addr);
+		const float valueX = *Module::exe_ptr<float>(ValueColumnX_Addr);
+
+		SumoOptionSlider& slider = BrightnessSlider(page);
+		slider.UpdateSprite();
+		slider.DrawArrows(int(valueX), int(*valueY), ValueColumnWidth);
+
+		const float originalY = *valueY;
+		*valueY = float(int(originalY) + RowHeight);
+		DrawHook.thiscall<void>(page);
+		*valueY = originalY;
+	}
+
+	// The options page input handler, with the Xbox row layout: row 0 is the
+	// brightness slider, rows 1 - 4 are the PC page's four toggles. In a race the
+	// Xbox and PC both hide the first and third toggles, rows 1 and 3 here.
+	inline static SafetyHookInline InputHook{};
+	static int __fastcall Input_dest(SumoPauseMenu* page, void*)
+	{
+		int row = page->menu_34.selectedRow_0;
+		page->menu_34.Update();
+
+		if (EventStep() == EventStepInRace)
+		{
+			if (row >= 1)
+				row++;
+			if (row >= 3)
+				row++;
+		}
+
+		SumoOptionSlider& slider = BrightnessSlider(page);
+		SumoOptionToggle* toggle = (row >= 1 && row <= 4) ? &page->optionToggles_6DC[row - 1] : nullptr;
+
+		switch (page->ReadAction())
+		{
+			case SumoMenuAction::Back: // leaves the page, brightness goes back to what it was on opening
+				if (Game::SwitchOn(1 << int(SwitchId::Start)))
+				{
+					LicenseBrightness::Set(ValueOnOpen);
+					page->state_9AC++;
+					page->transition_9B0 = 2;
+				}
+				break;
+			case SumoMenuAction::Accept: // the toggles and brightness are kept in the license and saved with it
+				page->SaveOptionToggles();
+				LicenseBrightness::MarkForSave();
+				page->state_9AC++;
+				page->subState_9B4 = 0;
+				page->transition_9B0 = 1;
+				break;
+			case SumoMenuAction::Up:
+				page->menu_34.SelectPrev();
+				break;
+			case SumoMenuAction::Down:
+				page->menu_34.SelectNext();
+				break;
+			case SumoMenuAction::Left:
+				if (row == 0)
+				{
+					slider.Left();
+					LicenseBrightness::Set(ValueFromStep(slider.Value()));
+				}
+				else if (toggle)
+					toggle->Left();
+				break;
+			case SumoMenuAction::Right:
+				if (row == 0)
+				{
+					slider.Right();
+					LicenseBrightness::Set(ValueFromStep(slider.Value()));
+				}
+				else if (toggle)
+					toggle->Right();
+				break;
+		}
+		return 0;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "RestoreBrightnessOption";
+	}
+
+	bool validate() override
+	{
+		return true;
+	}
+
+	bool apply() override
+	{
+		uint32_t* tablePush = Module::exe_ptr<uint32_t>(OptionsSetup_TablePush_Addr);
+		const OptionItem* original = Module::exe_ptr<OptionItem>(OptionItemTable_Addr);
+		if (*tablePush != uint32_t(uintptr_t(original)))
+		{
+			spdlog::error("RestoreBrightnessOption: options page setup not as expected, brightness row left out");
+			return false;
+		}
+
+		std::copy_n(original, OptionItemTable_Count, ItemTable);
+		ItemTable[BrightnessItem] = BrightnessLabel;
+		Memory::VP::Patch(tablePush, uint32_t(uintptr_t(ItemTable)));
+
+		SetupHook = safetyhook::create_mid(Module::exe_ptr(OptionsSetup_ItemLoop_Addr), Setup_dest);
+		DrawHook = safetyhook::create_inline(Module::exe_ptr(OptionsDraw_Addr), Draw_dest);
+		InputHook = safetyhook::create_inline(Module::exe_ptr(OptionsInput_Addr), Input_dest);
+		PageCloseHook = safetyhook::create_mid(Module::exe_ptr(PageClose_Addr), PageClose_dest);
+
+		return SetupHook && DrawHook && InputHook && PageCloseHook;
+	}
+
+	static RestoreBrightnessOption instance;
+};
+RestoreBrightnessOption RestoreBrightnessOption::instance;
