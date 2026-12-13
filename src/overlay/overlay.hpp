@@ -47,6 +47,9 @@ class Overlay
 {
 public:
 	inline static float GlobalFontScale = 2.0f;
+	// Picks GlobalFontScale from the game's resolution while the INI has no FontScale and none
+	// has been chosen in the settings.
+	inline static bool FontScaleAuto = true;
 	inline static float GlobalOpacity = 0.8f;
 
 	enum Themes
@@ -141,6 +144,10 @@ public:
 	// directly; D3DEndScene picks it up between frames.
 	static void rebuild_fonts();
 	inline static bool FontsDirty = false;
+
+	// Sets GlobalFontScale from the back buffer height when FontScaleAuto is on, marking
+	// the fonts dirty if it changed.
+	static void update_auto_font_scale();
 
 	static bool settings_read();
 	static bool settings_write();

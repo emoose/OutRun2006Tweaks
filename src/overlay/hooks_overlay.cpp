@@ -204,6 +204,7 @@ class D3DHooks : public Hook
 			// A new atlas needs a new font texture. Dropping the device objects
 			// here leaves ImGui_ImplDX9_NewFrame to build them again below, and
 			// happens between frames where changing the atlas is safe.
+			Overlay::update_auto_font_scale();
 			if (Overlay::FontsDirty)
 			{
 				Overlay::rebuild_fonts();

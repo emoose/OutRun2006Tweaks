@@ -5,6 +5,7 @@
 #include "plugin.hpp"
 #include "game_addrs.hpp"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include "notifications.hpp"
 #include "resource.h"
 #include "overlay.hpp"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <fstream>
 #include <format>
+#include <unordered_set>
 #include <vector>
 #include <ini.h>
 #include "input_manager.hpp"
@@ -131,7 +133,23 @@ void Overlay::init_imgui()
 	io.IniFilename = imguiIniPath.c_str();
 
 	Overlay::apply_style();
+	Overlay::update_auto_font_scale();
 	Overlay::rebuild_fonts();
+}
+
+void Overlay::update_auto_font_scale()
+{
+	if (!FontScaleAuto || !Game::D3DPresentParams || !Game::D3DPresentParams->BackBufferHeight)
+		return;
+
+	// 2.0 at 1080p, 2.5 at 2160p
+	const float height = float(Game::D3DPresentParams->BackBufferHeight);
+	const float scale = std::clamp(std::round((1.5f + height / 2160.0f) * 20.0f) / 20.0f, 1.0f, 3.5f);
+	if (scale == GlobalFontScale)
+		return;
+
+	GlobalFontScale = scale;
+	FontsDirty = true;
 }
 
 void Overlay::rebuild_fonts()
@@ -592,6 +610,7 @@ static void render_first_run_intro()
 	if (fontScaleHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
 	{
 		Overlay::GlobalFontScale = fontScale;
+		Overlay::FontScaleAuto = false;
 		Overlay::FontsDirty = true;
 		changed = true;
 		fontScaleHeld = false;
@@ -628,6 +647,41 @@ void ForceShowCursor(bool show)
 	{
 		counter = ShowCursor(show);
 	} while ((show && counter < 0) || (!show && counter >= 0));
+}
+
+// Window positions saved in OutRun2006Tweaks.imgui.ini can be off screen after a switch to a
+// lower resolution, and ImGui only keeps a small corner of such a window visible. Each window
+// is moved fully on screen the first time it shows after the display size changes, so a
+// window dragged partly off screen afterwards stays where it was put.
+static void KeepWindowsOnScreen()
+{
+	static ImVec2 lastDisplay{};
+	static std::unordered_set<ImGuiID> checked;
+
+	const ImVec2 display = ImGui::GetIO().DisplaySize;
+	if (display.x <= 0.0f || display.y <= 0.0f)
+		return;
+	if (display.x != lastDisplay.x || display.y != lastDisplay.y)
+	{
+		checked.clear();
+		lastDisplay = display;
+	}
+
+	constexpr ImGuiWindowFlags Skipped = ImGuiWindowFlags_ChildWindow | ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip;
+	for (ImGuiWindow* window : ImGui::GetCurrentContext()->Windows)
+	{
+		// A window's first frame can be hidden while its size is still being worked out.
+		if (!window->WasActive || window->Hidden || (window->Flags & Skipped))
+			continue;
+		if (!checked.insert(window->ID).second)
+			continue;
+
+		const ImVec2 pos{
+			std::clamp(window->Pos.x, 0.0f, (std::max)(0.0f, display.x - window->Size.x)),
+			std::clamp(window->Pos.y, 0.0f, (std::max)(0.0f, display.y - window->Size.y)) };
+		if (pos.x != window->Pos.x || pos.y != window->Pos.y)
+			ImGui::SetWindowPos(window, pos);
+	}
 }
 
 bool Overlay::render()
@@ -676,6 +730,7 @@ bool Overlay::render()
 
 	// Start the Dear ImGui frame
 	ImGui::NewFrame();
+	KeepWindowsOnScreen();
 
 	// Notifications are rendered before any other window
 	Notifications::instance.render();
@@ -799,7 +854,11 @@ bool Overlay::settings_read()
 #endif
 	}
 
-	GlobalFontScale = ini.Get("Overlay", "FontScale", GlobalFontScale);
+	float fontScale = 0.0f;
+	fontScale = ini.Get("Overlay", "FontScale", fontScale);
+	FontScaleAuto = fontScale <= 0.0f;
+	if (!FontScaleAuto)
+		GlobalFontScale = fontScale;
 	GlobalOpacity = ini.Get("Overlay", "Opacity", GlobalOpacity);
 	CurrentTheme = std::clamp(ini.Get("Overlay", "Theme", CurrentTheme), 0, int(Theme_Count) - 1);
 
@@ -827,7 +886,8 @@ bool Overlay::settings_write()
 	inih::INIReader ini;
 	ini.Set("Overlay", "FirstRunUniqueId", machine_id());
 	ini.Set("Overlay", "LastRunVersion", MODULE_VERSION_STR);
-	ini.Set("Overlay", "FontScale", GlobalFontScale);
+	if (!FontScaleAuto)
+		ini.Set("Overlay", "FontScale", GlobalFontScale);
 	ini.Set("Overlay", "Opacity", GlobalOpacity);
 	ini.Set("Overlay", "Theme", CurrentTheme);
 

@@ -38,6 +38,7 @@ class OverlaySettingsWindow : public OverlayWindow
 			fontScaleHeld = true;
 		if (fontScaleHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
 		{
+			Overlay::FontScaleAuto = false;
 			Overlay::FontsDirty = true;
 			changed = true;
 			fontScaleHeld = false;
