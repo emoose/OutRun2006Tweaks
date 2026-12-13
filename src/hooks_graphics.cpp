@@ -779,12 +779,7 @@ public:
 			if (memcmp(code, GlowExtract_Original, sizeof(GlowExtract_Original)) != 0)
 				spdlog::warn("RestoreSkyGlow: glow extract shader not as expected, colour test left as is");
 			else
-			{
-				DWORD old;
-				VirtualProtect(code, sizeof(GlowExtract_Fixed), PAGE_EXECUTE_READWRITE, &old);
-				memcpy(code, GlowExtract_Fixed, sizeof(GlowExtract_Fixed));
-				VirtualProtect(code, sizeof(GlowExtract_Fixed), old, &old);
-			}
+				Memory::VP::Patch(code, std::to_array(GlowExtract_Fixed));
 		}
 
 		// jz over the one time setup, six bytes.
