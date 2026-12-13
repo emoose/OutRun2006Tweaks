@@ -823,6 +823,16 @@ class HUDArcadeLayout : public Hook
 	{
 		inFrame = false;
 	}
+	// Time Attack AT/MT label, animated form (0x4BE4B0 when [0x830394] is 0): 0x428980 draws 0x2C00AB/AC/AD and then
+	// 0x2C00A9/AA, placed by sprite data, between 0xBE522 and 0xBE571. Same part offset as the frame.
+	static constexpr int AnimLabelStart = 0xBE522;
+	static constexpr int AnimLabelEnd = 0xBE571;
+	inline static SafetyHookMid animOn = {};
+	inline static SafetyHookMid animOff = {};
+	static void anim_on(safetyhook::Context& ctx)
+	{
+		inFrame = Settings::HUDArcadeBottomRow;
+	}
 
 public:
 	std::string_view description() override
@@ -841,6 +851,8 @@ public:
 		frameOn = safetyhook::create_mid(Module::exe_ptr(FrameCall), frame_on);
 		frameOff = safetyhook::create_mid(Module::exe_ptr(FrameAfter), frame_off);
 		partCopy = safetyhook::create_mid(Module::exe_ptr(0x28C0A), part_copied);
+		animOn = safetyhook::create_mid(Module::exe_ptr(AnimLabelStart), anim_on);
+		animOff = safetyhook::create_mid(Module::exe_ptr(AnimLabelEnd), frame_off);
 		return true;
 	}
 	static HUDArcadeLayout instance;
