@@ -69,6 +69,8 @@ public:
 
 	inline static bool NotifyEnable = true;
 	inline static int NotifyDisplayTime = 7;
+	// Multiplies the notification size, which otherwise follows GlobalFontScale.
+	inline static float NotifySize = 1.0f;
 	inline static bool NotifyOnlineEnable = true;
 	inline static int NotifyOnlineUpdateTime = 20;
 	inline static int NotifyHideMode = 1;

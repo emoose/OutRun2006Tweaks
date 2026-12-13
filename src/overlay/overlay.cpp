@@ -604,13 +604,16 @@ static void render_first_run_intro()
 
 	bool changed = false;
 	static bool fontScaleHeld = false;
-	static float fontScale = Overlay::GlobalFontScale; // TODO: This can go stale if user closes popup -> changes setting in Overlay -> opens popup
+	static float fontScale = Overlay::GlobalFontScale;
+	if (!fontScaleHeld)
+		fontScale = Overlay::GlobalFontScale;
 	if (ImGui::SliderFloat("Font Scale", &fontScale, 0.5f, 3.5f))
 		fontScaleHeld = true;
 	if (fontScaleHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
 	{
 		Overlay::GlobalFontScale = fontScale;
 		Overlay::FontScaleAuto = false;
+		Notifications::instance.add(std::format("Font size changed to {:.3f}", fontScale));
 		Overlay::FontsDirty = true;
 		changed = true;
 		fontScaleHeld = false;
@@ -864,6 +867,7 @@ bool Overlay::settings_read()
 
 	NotifyEnable = ini.Get("Notifications", "Enable", NotifyEnable);
 	NotifyDisplayTime = ini.Get("Notifications", "DisplayTime", NotifyDisplayTime);
+	NotifySize = std::clamp(ini.Get("Notifications", "Size", NotifySize), 0.5f, 2.0f);
 	NotifyOnlineEnable = ini.Get("Notifications", "OnlineEnable", NotifyOnlineEnable);
 	NotifyOnlineUpdateTime = ini.Get("Notifications", "OnlineUpdateTime", NotifyOnlineUpdateTime);
 	NotifyHideMode = ini.Get("Notifications", "HideMode", NotifyHideMode);
@@ -893,6 +897,7 @@ bool Overlay::settings_write()
 
 	ini.Set("Notifications", "Enable", NotifyEnable);
 	ini.Set("Notifications", "DisplayTime", NotifyDisplayTime);
+	ini.Set("Notifications", "Size", NotifySize);
 	ini.Set("Notifications", "OnlineEnable", NotifyOnlineEnable);
 	ini.Set("Notifications", "OnlineUpdateTime", NotifyOnlineUpdateTime);
 	ini.Set("Notifications", "HideMode", NotifyHideMode);

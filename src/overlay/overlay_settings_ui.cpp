@@ -6,6 +6,8 @@
 #include "game_addrs.hpp"
 #include <imgui.h>
 #include "overlay.hpp"
+#include "notifications.hpp"
+#include <format>
 
 // Overlay tab: the overlay's own preferences. These live in a separate INI to
 // the mod's settings and aren't in the Setting<> registry, so they are laid out
@@ -27,21 +29,40 @@ class OverlaySettingsWindow : public OverlayWindow
 		if (ImGui::Combo("Theme", &Overlay::CurrentTheme, Overlay::theme_names(), Overlay::Theme_Count))
 		{
 			Overlay::apply_style();
+			Notifications::instance.add(std::format("Theme changed to {}", Overlay::theme_names()[Overlay::CurrentTheme]));
 			changed = true;
 		}
 
 		// The font is rasterised at whatever scale is picked, so a change means
 		// rebuilding the atlas. Only done once the slider is let go of, rather
-		// than on every frame of the drag.
+		// than on every frame of the drag; until then the slider edits a copy, as
+		// notifications size themselves from GlobalFontScale.
 		static bool fontScaleHeld = false;
-		if (ImGui::SliderFloat("Font Scale", &Overlay::GlobalFontScale, 0.5f, 3.5f))
+		static float fontScale = Overlay::GlobalFontScale;
+		if (!fontScaleHeld)
+			fontScale = Overlay::GlobalFontScale;
+		if (ImGui::SliderFloat("Font Scale", &fontScale, 0.5f, 3.5f))
 			fontScaleHeld = true;
 		if (fontScaleHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
 		{
+			Overlay::GlobalFontScale = fontScale;
 			Overlay::FontScaleAuto = false;
 			Overlay::FontsDirty = true;
+			Notifications::instance.add(std::format("Font size changed to {:.3f}", Overlay::GlobalFontScale));
 			changed = true;
 			fontScaleHeld = false;
+		}
+
+		static bool notifySizeHeld = false;
+		if (ImGui::SliderFloat("Notification Size", &Overlay::NotifySize, 0.5f, 2.0f))
+		{
+			notifySizeHeld = true;
+			changed = true;
+		}
+		if (notifySizeHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
+		{
+			Notifications::instance.add(std::format("Notification size changed to {:.2f}", Overlay::NotifySize));
+			notifySizeHeld = false;
 		}
 
 		if (ImGui::SliderFloat("Opacity", &Overlay::GlobalOpacity, 0.1f, 1.0f))

@@ -9,6 +9,7 @@
 inline size_t maxNotifications = 5;
 inline std::chrono::seconds displayDuration = std::chrono::seconds(10);
 
+// Sizes at the default GlobalFontScale of 2.0 and NotifySize of 1.0.
 inline ImVec2 notificationSize = { 600, 100 };
 inline float notificationSpacing = 10.0f;
 inline float notificationTextScale = 1.5f;
@@ -77,14 +78,21 @@ public:
 		// which letterboxing pulls inward.
 		const Overlay::ContentRect content = Overlay::content_rect();
 
-		float startX = content.x + content.width - notificationSize.x - 10.f;  // 10px padding from the right
-		float curY = (content.height / 4.0f) - (notifications.size() * (notificationSize.y + notificationSpacing) / 2.0f);
+		// The text already scales with the font, so the box has to as well.
+		const float scale = Overlay::GlobalFontScale / 2.0f * Overlay::NotifySize;
+		const ImVec2 boxSize{ notificationSize.x * scale, notificationSize.y * scale };
+		const float spacing = notificationSpacing * scale;
+		const float paddingX = 10.0f * scale;
+		const float paddingY = 5.0f * scale;
+
+		float startX = content.x + content.width - boxSize.x - paddingX;
+		float curY = (content.height / 4.0f) - (notifications.size() * (boxSize.y + spacing) / 2.0f);
 
 		std::lock_guard<std::mutex> lock(notificationsMutex);
 
 		for (size_t i = 0; i < notifications.size(); ++i)
 		{
-			auto windowSize = notificationSize;
+			auto windowSize = boxSize;
 			const auto& notification = notifications[i];
 
 			ImGui::SetNextWindowPos(ImVec2(startX, curY));
@@ -99,7 +107,7 @@ public:
                 if (notification.onMouseClick)
                     notification.onMouseClick();
 
-			ImGui::SetWindowFontScale(notificationTextScale);
+			ImGui::SetWindowFontScale(notificationTextScale * Overlay::NotifySize);
 
 			// Split the message into lines
 			std::vector<std::string> lines;
@@ -117,32 +125,30 @@ public:
 			// Calculate total height for all lines
 			float totalTextHeight = 0.0f;
 			for (const auto& singleLine : lines) {
-				ImVec2 lineSize = ImGui::CalcTextSize(singleLine.c_str(), nullptr, true, windowSize.x - 20.0f);
+				ImVec2 lineSize = ImGui::CalcTextSize(singleLine.c_str(), nullptr, true, windowSize.x - paddingX * 2.0f);
 				totalTextHeight += lineSize.y;
 			}
 			totalTextHeight += (lines.size() - 1) * ImGui::GetStyle().ItemSpacing.y;
 
 			// Adjust window height if necessary
-			if (totalTextHeight + 40.0f > windowSize.y)
-				windowSize.y = totalTextHeight + 40.0f;
+			if (totalTextHeight + paddingY * 8.0f > windowSize.y)
+				windowSize.y = totalTextHeight + paddingY * 8.0f;
 
 			ImGui::SetWindowSize(windowSize);
 
-			curY += windowSize.y + notificationSpacing;
+			curY += windowSize.y + spacing;
 
 			// Center text block vertically
-			float paddingY = 5.0f;
 			float currentYOffset = (windowSize.y - totalTextHeight) / 2.0f;
 			currentYOffset = max(currentYOffset, paddingY);
 
 			for (const auto& singleLine : lines) {
 				// Calculate individual line size
-				ImVec2 lineSize = ImGui::CalcTextSize(singleLine.c_str(), nullptr, true, windowSize.x - 20.0f);
+				ImVec2 lineSize = ImGui::CalcTextSize(singleLine.c_str(), nullptr, true, windowSize.x - paddingX * 2.0f);
 
 				// Center line horizontally
 				if (singleLine != "---")
 				{
-					float paddingX = 10.0f;
 					float offsetX = (windowSize.x - lineSize.x) / 2.0f;
 					offsetX = max(offsetX, paddingX);
 
