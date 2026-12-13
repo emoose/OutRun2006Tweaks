@@ -3,6 +3,9 @@
 #include "game_addrs.hpp"
 #include <iostream>
 #include <array>
+#include <algorithm>
+#include <cmath>
+#include "shaders/brightness_ramp_ps.h"
 
 namespace Settings
 {
@@ -14,6 +17,9 @@ namespace Settings
 		"Likely not console-accurate, but can help reduce the aliasing with Factor = 4 or higher." };
 	Setting<bool> RestoreXboxBrightness{ "Graphics", "RestoreXboxBrightness", false,
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
+	Setting<float> Brightness{ "Graphics", "Brightness", 1.0f,
+		"Brightness option from the Xbox releases, applied the same way through a gamma ramp. "
+		"1.0 leaves the picture unchanged, lower darkens, higher brightens.", Range<float>{ 0.5f, 1.5f } };
 
 	Setting<bool> UseHiDefCharacters{ "Graphics", "UseHiDefCharacters", true,
 		"Forces hi-def versions of Alberto/Jennifer/Clarissa during gameplay." };
@@ -1392,3 +1398,189 @@ public:
 	static VSyncOverride instance;
 };
 VSyncOverride VSyncOverride::instance;
+
+// The Xbox releases apply their brightness option through the hardware gamma ramp,
+// a 256 entry table each 8-bit channel goes through on its way to the display. The
+// PC port dropped the option along with the ramp, and a D3D9 ramp only works in
+// exclusive fullscreen anyway, so the finished frame goes through the same table in
+// a pixel shader instead. Point sampling keeps every channel on its own table entry,
+// so the result matches the console's ramp value for value.
+//
+// It runs from the overlay's EndScene hook, after the game and its UI have drawn and
+// before the overlay itself, which the console ramp would never have touched.
+
+namespace BrightnessRamp
+{
+	IDirect3DPixelShader9* Shader = nullptr;
+	IDirect3DTexture9* Ramp = nullptr;      // 256x1, managed, so it survives a device reset
+	IDirect3DTexture9* FrameCopy = nullptr; // back buffer sized render target, default pool
+	IDirect3DStateBlock9* State = nullptr;
+	float RampMaster = 0.0f;
+
+	// Xbox C2C builds the ramp (sub_1A990) from { master, red, green, blue } as
+	// pow(i / 255, 1 / (master * channel)), clamped and rounded to 8 bits. The
+	// channel factors are always 1 there, so one curve serves all three.
+	bool BuildRamp(IDirect3DDevice9* device, float master)
+	{
+		if (!Ramp && FAILED(device->CreateTexture(256, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &Ramp, nullptr)))
+			return false;
+
+		D3DLOCKED_RECT locked;
+		if (FAILED(Ramp->LockRect(0, &locked, nullptr, 0)))
+			return false;
+
+		// Kept in the same float/double mix as the console code, so values that land
+		// near a rounding boundary round the same way.
+		const float exponent = 1.0f / master;
+		uint32_t* texels = static_cast<uint32_t*>(locked.pBits);
+		for (int i = 0; i < 256; i++)
+		{
+			const float input = float(i) * 0.003921569f;
+			float value = float(std::pow(double(input), double(exponent)));
+			value = std::clamp(value, 0.0f, 1.0f);
+			const uint32_t entry = uint32_t(double(value) * 255.0 + 0.5);
+			texels[i] = D3DCOLOR_ARGB(255, entry, entry, entry);
+		}
+
+		Ramp->UnlockRect(0);
+		RampMaster = master;
+		return true;
+	}
+
+	void Apply()
+	{
+		const float master = std::clamp(Settings::Brightness.get(), 0.5f, 1.5f);
+		if (master == 1.0f)
+			return;
+
+		IDirect3DDevice9* device = Game::D3DDevice();
+		if (!device)
+			return;
+
+		if (!Shader && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(BrightnessRampPS), &Shader)))
+			return;
+		if (RampMaster != master && !BuildRamp(device, master))
+			return;
+
+		IDirect3DSurface9* back = nullptr;
+		if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back)))
+			return;
+
+		D3DSURFACE_DESC desc;
+		back->GetDesc(&desc);
+		if (FrameCopy)
+		{
+			D3DSURFACE_DESC copyDesc;
+			FrameCopy->GetLevelDesc(0, &copyDesc);
+			if (copyDesc.Width != desc.Width || copyDesc.Height != desc.Height || copyDesc.Format != desc.Format)
+			{
+				FrameCopy->Release();
+				FrameCopy = nullptr;
+			}
+		}
+		if (!FrameCopy && FAILED(device->CreateTexture(desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+			desc.Format, D3DPOOL_DEFAULT, &FrameCopy, nullptr)))
+		{
+			back->Release();
+			return;
+		}
+		if (!State && FAILED(device->CreateStateBlock(D3DSBT_ALL, &State)))
+		{
+			back->Release();
+			return;
+		}
+
+		IDirect3DSurface9* copy = nullptr;
+		FrameCopy->GetSurfaceLevel(0, &copy);
+		device->StretchRect(back, nullptr, copy, nullptr, D3DTEXF_POINT);
+		copy->Release();
+
+		// The game keeps its own copies of device state and skips setting anything it
+		// believes is already set, so everything changed here has to go back exactly.
+		// A state block covers all of it but the render target and depth surface.
+		State->Capture();
+		IDirect3DSurface9* prevTarget = nullptr;
+		IDirect3DSurface9* prevDepth = nullptr;
+		device->GetRenderTarget(0, &prevTarget);
+		device->GetDepthStencilSurface(&prevDepth);
+
+		device->SetRenderTarget(0, back);
+		device->SetDepthStencilSurface(nullptr);
+
+		device->SetVertexShader(nullptr);
+		device->SetPixelShader(Shader);
+		device->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+		device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+		device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+		device->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+		device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+		device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+		device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+		device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+		device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+		device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+		device->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+
+		device->SetTexture(0, FrameCopy);
+		device->SetTexture(1, Ramp);
+		for (DWORD s = 0; s < 2; s++)
+		{
+			device->SetSamplerState(s, D3DSAMP_MINFILTER, D3DTEXF_POINT);
+			device->SetSamplerState(s, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+			device->SetSamplerState(s, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+			device->SetSamplerState(s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+			device->SetSamplerState(s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+			device->SetSamplerState(s, D3DSAMP_SRGBTEXTURE, FALSE);
+		}
+
+		// Pre-transformed quad with the half pixel offset, so each pixel samples the
+		// centre of its own texel in the copy.
+		struct Vertex { float x, y, z, rhw, u, v; };
+		const float w = float(desc.Width) - 0.5f;
+		const float h = float(desc.Height) - 0.5f;
+		const Vertex quad[4] =
+		{
+			{ -0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f },
+			{ w,     -0.5f, 0.0f, 1.0f, 1.0f, 0.0f },
+			{ -0.5f, h,     0.0f, 1.0f, 0.0f, 1.0f },
+			{ w,     h,     0.0f, 1.0f, 1.0f, 1.0f },
+		};
+		device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vertex));
+
+		// Render target first: setting it resets the viewport, which the state block
+		// then puts back.
+		device->SetRenderTarget(0, prevTarget);
+		device->SetDepthStencilSurface(prevDepth);
+		State->Apply();
+
+		for (IDirect3DSurface9* s : { prevTarget, prevDepth, back })
+			if (s)
+				s->Release();
+	}
+
+	// Default pool resources and state blocks have to go before a device reset.
+	void Release()
+	{
+		if (FrameCopy)
+		{
+			FrameCopy->Release();
+			FrameCopy = nullptr;
+		}
+		if (State)
+		{
+			State->Release();
+			State = nullptr;
+		}
+	}
+}
+
+void BrightnessRamp_Apply()
+{
+	BrightnessRamp::Apply();
+}
+
+void BrightnessRamp_Release()
+{
+	BrightnessRamp::Release();
+}

@@ -9,6 +9,8 @@ extern void DInput_RegisterNewDevices(); // hooks_input.cpp
 extern void SetVibration(int userId, float leftMotor, float rightMotor); // hooks_forcefeedback.cpp
 extern void AudioHooks_Update(int numUpdates); // hooks_audio.cpp
 extern void CDSwitcher_ReadIni(const std::filesystem::path& iniPath);
+extern void BrightnessRamp_Apply(); // hooks_graphics.cpp
+extern void BrightnessRamp_Release(); // hooks_graphics.cpp
 
 namespace Module
 {

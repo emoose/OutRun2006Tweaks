@@ -197,6 +197,8 @@ class D3DHooks : public Hook
 			}
 		}
 
+		BrightnessRamp_Apply();
+
 		if (overlayInited)
 		{
 			// A new atlas needs a new font texture. Dropping the device objects
@@ -221,6 +223,8 @@ class D3DHooks : public Hook
 	{
 		if (overlayInited)
 			ImGui_ImplDX9_InvalidateDeviceObjects();
+
+		BrightnessRamp_Release();
 
 		if (LetterboxVertex)
 		{
