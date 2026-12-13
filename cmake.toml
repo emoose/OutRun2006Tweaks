@@ -60,14 +60,25 @@ compile-options = ["/utf-8"]
 [fetch-content]
 ogg = { git = "https://github.com/xiph/ogg", tag = "v1.3.6" }
 flac = { git = "https://github.com/xiph/flac", tag = "1.5.0" }
-miniupnpc = { git = "https://github.com/miniupnp/miniupnp", tag = "miniupnpd_2_3_10", subdir = "miniupnpc" }
+miniupnpc = { git = "https://github.com/miniupnp/miniupnp", tag = "miniupnpc_2_3_5", subdir = "miniupnpc" }
 jsoncpp = { git = "https://github.com/open-source-parsers/jsoncpp.git", tag = "1.9.8" }
 zlib = { git = "https://github.com/madler/zlib", tag = "v1.3.2" }
-sdl = { git = "https://github.com/libsdl-org/SDL", tag = "release-3.4.12" }
+sdl = { git = "https://github.com/libsdl-org/SDL", tag = "release-3.4.22" }
+
+# Chat only connects over plain ws://, with no compression, so TLS and zlib stay off.
+# zlib would also need find_package(ZLIB), which the fetched zlib above doesn't provide.
+[fetch-content.ixwebsocket]
+git = "https://github.com/machinezone/IXWebSocket"
+tag = "v13.0.0"
+cmake-before = """
+set(USE_TLS OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
+"""
 
 [fetch-content.safetyhook]
 git = "https://github.com/cursey/safetyhook"
-tag = "f44cc070a8340f2f26649553c49533475417304d"
+tag = "345490d5466a87177b13a8e311c3d8b8163d8989"
 cmake-before="""
 set(SAFETYHOOK_FETCH_ZYDIS ON)
 """
@@ -85,7 +96,6 @@ sources = ["*.ini", "src/**.cpp", "src/**.c", "src/**.def", "src/Resource.rc",
     "external/imgui/imgui_draw.cpp",
     "external/imgui/imgui_tables.cpp",
     "external/imgui/imgui_widgets.cpp",
-	"external/IXWebSocket/ixwebsocket/**"
 ]
 headers = ["src/**.hpp", "src/**.h", "external/ModUtils/Patterns.h", "external/ModUtils/MemoryMgr.h", "external/xxHash/xxhash.h", "external/miniz/miniz.h", "external/ini-cpp/ini/ini.h"]
 include-directories = ["shared/", "src/", "include/", 
@@ -94,7 +104,6 @@ include-directories = ["shared/", "src/", "include/",
     "external/xxHash/",
     "external/miniz/",
     "external/imgui/",
-	"external/IXWebSocket/"
 ]
 compile-options = ["/GS-", "/bigobj", "/EHa", "/MP", "/utf-8"]
 link-options = ["/DEBUG", "/OPT:REF", "/OPT:ICF"]
@@ -111,6 +120,7 @@ link-libraries = [
     "Hid.lib",
     "libminiupnpc-static",
     "SDL3-static",
+    "ixwebsocket",
     "Winmm.lib",
     "Setupapi.lib",
     "Crypt32.lib"

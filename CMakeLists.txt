@@ -91,12 +91,12 @@ FetchContent_Declare(flac
 )
 FetchContent_MakeAvailable(flac)
 
-message(STATUS "Fetching miniupnpc (miniupnpd_2_3_10)...")
+message(STATUS "Fetching miniupnpc (miniupnpc_2_3_5)...")
 FetchContent_Declare(miniupnpc
 	GIT_REPOSITORY
 		"https://github.com/miniupnp/miniupnp"
 	GIT_TAG
-		miniupnpd_2_3_10
+		miniupnpc_2_3_5
 	SOURCE_SUBDIR
 		miniupnpc
 )
@@ -120,23 +120,36 @@ FetchContent_Declare(zlib
 )
 FetchContent_MakeAvailable(zlib)
 
-message(STATUS "Fetching sdl (release-3.4.12)...")
+message(STATUS "Fetching sdl (release-3.4.22)...")
 FetchContent_Declare(sdl
 	GIT_REPOSITORY
 		"https://github.com/libsdl-org/SDL"
 	GIT_TAG
-		release-3.4.12
+		release-3.4.22
 )
 FetchContent_MakeAvailable(sdl)
 
+set(USE_TLS OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
+
+message(STATUS "Fetching ixwebsocket (v13.0.0)...")
+FetchContent_Declare(ixwebsocket
+	GIT_REPOSITORY
+		"https://github.com/machinezone/IXWebSocket"
+	GIT_TAG
+		v13.0.0
+)
+FetchContent_MakeAvailable(ixwebsocket)
+
 set(SAFETYHOOK_FETCH_ZYDIS ON)
 
-message(STATUS "Fetching safetyhook (f44cc070a8340f2f26649553c49533475417304d)...")
+message(STATUS "Fetching safetyhook (345490d5466a87177b13a8e311c3d8b8163d8989)...")
 FetchContent_Declare(safetyhook
 	GIT_REPOSITORY
 		"https://github.com/cursey/safetyhook"
 	GIT_TAG
-		f44cc070a8340f2f26649553c49533475417304d
+		345490d5466a87177b13a8e311c3d8b8163d8989
 )
 FetchContent_MakeAvailable(safetyhook)
 
@@ -175,98 +188,6 @@ set(outrun2006tweaks_SOURCES
 	OutRun2006Tweaks.ini
 	OutRun2006Tweaks.lods.ini
 	cmake.toml
-	"external/IXWebSocket/ixwebsocket/IXBase64.h"
-	"external/IXWebSocket/ixwebsocket/IXBench.cpp"
-	"external/IXWebSocket/ixwebsocket/IXBench.h"
-	"external/IXWebSocket/ixwebsocket/IXCancellationRequest.cpp"
-	"external/IXWebSocket/ixwebsocket/IXCancellationRequest.h"
-	"external/IXWebSocket/ixwebsocket/IXConnectionState.cpp"
-	"external/IXWebSocket/ixwebsocket/IXConnectionState.h"
-	"external/IXWebSocket/ixwebsocket/IXDNSLookup.cpp"
-	"external/IXWebSocket/ixwebsocket/IXDNSLookup.h"
-	"external/IXWebSocket/ixwebsocket/IXExponentialBackoff.cpp"
-	"external/IXWebSocket/ixwebsocket/IXExponentialBackoff.h"
-	"external/IXWebSocket/ixwebsocket/IXGetFreePort.cpp"
-	"external/IXWebSocket/ixwebsocket/IXGetFreePort.h"
-	"external/IXWebSocket/ixwebsocket/IXGzipCodec.cpp"
-	"external/IXWebSocket/ixwebsocket/IXGzipCodec.h"
-	"external/IXWebSocket/ixwebsocket/IXHttp.cpp"
-	"external/IXWebSocket/ixwebsocket/IXHttp.h"
-	"external/IXWebSocket/ixwebsocket/IXHttpClient.cpp"
-	"external/IXWebSocket/ixwebsocket/IXHttpClient.h"
-	"external/IXWebSocket/ixwebsocket/IXHttpServer.cpp"
-	"external/IXWebSocket/ixwebsocket/IXHttpServer.h"
-	"external/IXWebSocket/ixwebsocket/IXNetSystem.cpp"
-	"external/IXWebSocket/ixwebsocket/IXNetSystem.h"
-	"external/IXWebSocket/ixwebsocket/IXProgressCallback.h"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterrupt.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterrupt.h"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterruptEvent.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterruptEvent.h"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterruptFactory.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterruptFactory.h"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterruptPipe.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSelectInterruptPipe.h"
-	"external/IXWebSocket/ixwebsocket/IXSetThreadName.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSetThreadName.h"
-	"external/IXWebSocket/ixwebsocket/IXSocket.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocket.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketAppleSSL.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketAppleSSL.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketConnect.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketConnect.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketFactory.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketFactory.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketMbedTLS.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketMbedTLS.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketOpenSSL.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketOpenSSL.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketServer.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketServer.h"
-	"external/IXWebSocket/ixwebsocket/IXSocketTLSOptions.cpp"
-	"external/IXWebSocket/ixwebsocket/IXSocketTLSOptions.h"
-	"external/IXWebSocket/ixwebsocket/IXStrCaseCompare.cpp"
-	"external/IXWebSocket/ixwebsocket/IXStrCaseCompare.h"
-	"external/IXWebSocket/ixwebsocket/IXUdpSocket.cpp"
-	"external/IXWebSocket/ixwebsocket/IXUdpSocket.h"
-	"external/IXWebSocket/ixwebsocket/IXUniquePtr.h"
-	"external/IXWebSocket/ixwebsocket/IXUrlParser.cpp"
-	"external/IXWebSocket/ixwebsocket/IXUrlParser.h"
-	"external/IXWebSocket/ixwebsocket/IXUserAgent.cpp"
-	"external/IXWebSocket/ixwebsocket/IXUserAgent.h"
-	"external/IXWebSocket/ixwebsocket/IXUtf8Validator.h"
-	"external/IXWebSocket/ixwebsocket/IXUuid.cpp"
-	"external/IXWebSocket/ixwebsocket/IXUuid.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocket.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocket.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketCloseConstants.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketCloseConstants.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketCloseInfo.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketErrorInfo.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketHandshake.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketHandshake.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketHandshakeKeyGen.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketHttpHeaders.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketHttpHeaders.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketInitResult.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketMessage.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketMessageType.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketOpenInfo.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketPerMessageDeflate.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketPerMessageDeflate.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketPerMessageDeflateCodec.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketPerMessageDeflateCodec.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketPerMessageDeflateOptions.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketPerMessageDeflateOptions.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketProxyServer.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketProxyServer.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketSendData.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketSendInfo.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketServer.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketServer.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketTransport.cpp"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketTransport.h"
-	"external/IXWebSocket/ixwebsocket/IXWebSocketVersion.h"
 	"external/ModUtils/MemoryMgr.h"
 	"external/ModUtils/Patterns.cpp"
 	"external/ModUtils/Patterns.h"
@@ -328,6 +249,7 @@ set(outrun2006tweaks_SOURCES
 	"src/resource.h"
 	"src/settings.cpp"
 	"src/settings.hpp"
+	"src/shaders/brightness_ramp_ps.h"
 	"src/upnp.cpp"
 	"src/upnp.hpp"
 )
@@ -364,7 +286,6 @@ target_include_directories(outrun2006tweaks PUBLIC
 	"external/xxHash/"
 	"external/miniz/"
 	"external/imgui/"
-	"external/IXWebSocket/"
 )
 
 target_link_libraries(outrun2006tweaks PUBLIC
@@ -378,6 +299,7 @@ target_link_libraries(outrun2006tweaks PUBLIC
 	Hid.lib
 	libminiupnpc-static
 	SDL3-static
+	ixwebsocket
 	Winmm.lib
 	Setupapi.lib
 	Crypt32.lib
