@@ -137,6 +137,40 @@ void Overlay::init_imgui()
 	Overlay::rebuild_fonts();
 }
 
+void Overlay::draw_link(const char* label, const char* url)
+{
+	const ImVec4 accent = ImGui::GetStyle().Colors[ImGuiCol_CheckMark];
+
+	ImGui::PushStyleColor(ImGuiCol_Text, accent);
+	ImGui::TextUnformatted(label);
+	ImGui::PopStyleColor();
+
+	if (!ImGui::IsItemHovered())
+		return;
+
+	// Underline on hover, along the bottom of the text just drawn.
+	const ImVec2 min = ImGui::GetItemRectMin();
+	const ImVec2 max = ImGui::GetItemRectMax();
+	ImGui::GetWindowDrawList()->AddLine(ImVec2(min.x, max.y), ImVec2(max.x, max.y),
+		ImGui::GetColorU32(accent));
+
+	ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	ImGui::SetTooltip("%s", url);
+
+	if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+		ShellExecuteA(nullptr, "open", url, 0, 0, SW_SHOWNORMAL);
+}
+
+void Overlay::draw_link_centred(const char* label, const char* url)
+{
+	const float avail = ImGui::GetContentRegionAvail().x;
+	const float width = ImGui::CalcTextSize(label).x;
+	if (width < avail)
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - width) * 0.5f);
+
+	draw_link(label, url);
+}
+
 void Overlay::update_auto_font_scale()
 {
 	if (!FontScaleAuto || !Game::D3DPresentParams || !Game::D3DPresentParams->BackBufferHeight)
@@ -580,33 +614,42 @@ static void render_first_run_intro()
 	ImGui::TextUnformatted("Letterboxing is enabled in menus by default, but racing is full widescreen. (can be changed to 4:3 in Tweaks settings)");
 
 	ImGui::Bullet();
-	ImGui::TextUnformatted("Controller vibration is supported, but disabled by default as some Bluetooth controllers can have framerate issues. (configure it in Controls settings)");
+	ImGui::TextUnformatted("Controller vibration is supported, but disabled by default as some Bluetooth controllers can have framerate issues. (configure it in Settings > Controls)");
 
 	ImGui::Bullet();
 	ImGui::TextUnformatted("Online play and leaderboards are back! Create an account from the game's menus to "
 		"race online, download ghosts to run against, and post times.");
-	ImGui::Indent();
-	if (ImGui::Button("Click to view leaderboards website"))
-		ShellExecuteA(nullptr, "open", LeaderboardsUrl, 0, 0, SW_SHOWNORMAL);
-	ImGui::Unindent();
+	Overlay::draw_link_centred("Click to view leaderboards website", LeaderboardsUrl);
 
 	ImGui::Bullet();
 	ImGui::TextUnformatted("The game's default UI textures were made for 2006 machines and are very low resolution. "
 		"HD replacements can be downloaded from the C2C GameBanana page:");
 
-	ImGui::Indent();
-	if (ImGui::Button(SpritesUrl))
-		ShellExecuteA(nullptr, "open", SpritesUrl, 0, 0, SW_SHOWNORMAL);
-	ImGui::Unindent();
+	Overlay::draw_link_centred(SpritesUrl, SpritesUrl);
 
 	ImGui::Spacing();
-	ImGui::TextUnformatted("If this font size isn't suitable, you can adjust it here (or in the Overlay section):");
+	{
+		const char* text = "If this font size isn't suitable, you can adjust it here (or in the Overlay section):";
+		const float avail = ImGui::GetContentRegionAvail().x;
+		const float width = ImGui::CalcTextSize(text).x;
+		if (width < avail)
+			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - width) * 0.5f);
+		ImGui::TextUnformatted(text);
+	}
 
 	bool changed = false;
 	static bool fontScaleHeld = false;
 	static float fontScale = Overlay::GlobalFontScale;
 	if (!fontScaleHeld)
 		fontScale = Overlay::GlobalFontScale;
+
+	// Centres the slider together with its label, which ImGui draws to its right.
+	const float sliderWidth = ImGui::GetFontSize() * 14.0f;
+	const float sliderTotal = sliderWidth + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("Font Scale").x;
+	const float sliderAvail = ImGui::GetContentRegionAvail().x;
+	if (sliderTotal < sliderAvail)
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (sliderAvail - sliderTotal) * 0.5f);
+	ImGui::SetNextItemWidth(sliderWidth);
 	if (ImGui::SliderFloat("Font Scale", &fontScale, 0.5f, 3.5f))
 		fontScaleHeld = true;
 	if (fontScaleHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))

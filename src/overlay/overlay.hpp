@@ -147,6 +147,10 @@ public:
 	static void rebuild_fonts();
 	inline static bool FontsDirty = false;
 
+	// Text in the theme's accent colour that opens url when clicked, underlined on hover.
+	static void draw_link(const char* label, const char* url);
+	static void draw_link_centred(const char* label, const char* url);
+
 	// Sets GlobalFontScale from the back buffer height when FontScaleAuto is on, marking
 	// the fonts dirty if it changed.
 	static void update_auto_font_scale();

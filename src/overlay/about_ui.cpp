@@ -56,36 +56,6 @@ class AboutWindow : public OverlayWindow
 		return year;
 	}
 
-	static void draw_link(const char* label, const char* url)
-	{
-		const ImVec4 accent = ImGui::GetStyle().Colors[ImGuiCol_CheckMark];
-
-		ImGui::PushStyleColor(ImGuiCol_Text, accent);
-		ImGui::TextUnformatted(label);
-		ImGui::PopStyleColor();
-
-		if (!ImGui::IsItemHovered())
-			return;
-
-		// Underline on hover, along the bottom of the text just drawn.
-		const ImVec2 min = ImGui::GetItemRectMin();
-		const ImVec2 max = ImGui::GetItemRectMax();
-		ImGui::GetWindowDrawList()->AddLine(ImVec2(min.x, max.y), ImVec2(max.x, max.y),
-			ImGui::GetColorU32(accent));
-
-		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-		ImGui::SetTooltip("%s", url);
-
-		if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-			ShellExecuteA(nullptr, "open", url, 0, 0, SW_SHOWNORMAL);
-	}
-
-	static void link_centred(const char* label, const char* url)
-	{
-		centre_next(label);
-		draw_link(label, url);
-	}
-
 public:
 	Kind kind() const override { return Kind::Tab; }
 	const char* name() const override { return "About"; }
@@ -125,7 +95,7 @@ public:
 		const std::string copyright = std::format("Copyright (c) 2024 - {} emoose", current_year());
 		text_centred_dim(copyright.c_str());
 
-		link_centred("https://github.com/emoose/OutRun2006Tweaks", "https://github.com/emoose/OutRun2006Tweaks");
+		Overlay::draw_link_centred("https://github.com/emoose/OutRun2006Tweaks", "https://github.com/emoose/OutRun2006Tweaks");
 
 		ImGui::Dummy(ImVec2(0.0f, lineHeight * 0.5f));
 		text_centred_dim("Thanks to jpviegas81 for contributions!");
@@ -142,7 +112,7 @@ public:
 		ImGui::PopTextWrapPos();
 		ImGui::Unindent(margin);
 
-		link_centred("https://ko-fi.com/emoose", "https://ko-fi.com/emoose");
+		Overlay::draw_link_centred("https://ko-fi.com/emoose", "https://ko-fi.com/emoose");
 	}
 
 	static AboutWindow instance;
