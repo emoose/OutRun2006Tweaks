@@ -26,12 +26,13 @@ namespace UPnP
 			std::thread* worker = nullptr;
 
 			// Kept from a successful attempt so shutdown can delete the mappings without
-			// discovering all over again.
+			// discovering all over again. Only mappings this machine added and that point at
+			// it are listed: a port another machine on the network already holds is theirs.
 			std::mutex igdMutex;
 			std::string controlUrl;
 			std::string serviceType;
 			std::string lanAddress;
-			bool mapped = false;
+			std::vector<std::pair<int, const char*>> ownedMappings;
 		};
 
 		// Never destroyed. Windows kills the worker thread before running the DLL's static
@@ -245,7 +246,21 @@ namespace UPnP
 				state().controlUrl = igd.urls.controlURL;
 				state().serviceType = data.first.servicetype;
 				state().lanAddress = lanaddr;
-				state().mapped = true;
+				state().ownedMappings.clear();
+
+				// A mapping that couldn't be read back still counts, as some routers store it
+				// without answering the read.
+				auto ours = [&](bool added, const std::string& client)
+				{
+					return added && (client.empty() || client == status.lanAddress);
+				};
+				for (const PortMapping& mapping : status.ports)
+				{
+					if (ours(mapping.tcpAdded, mapping.tcpClient))
+						state().ownedMappings.emplace_back(mapping.port, "TCP");
+					if (ours(mapping.udpAdded, mapping.udpClient))
+						state().ownedMappings.emplace_back(mapping.port, "UDP");
+				}
 			}
 
 			if (anyRejected)
@@ -359,17 +374,25 @@ namespace UPnP
 		}
 
 		std::lock_guard _(s.igdMutex);
-		if (!s.mapped)
+		if (s.ownedMappings.empty())
 			return;
 
-		for (int port : Ports)
+		int failed = 0;
+		for (const auto& [port, protocol] : s.ownedMappings)
 		{
 			const std::string portStr = std::to_string(port);
-			UPNP_DeletePortMapping(s.controlUrl.c_str(), s.serviceType.c_str(), portStr.c_str(), "TCP", nullptr);
-			UPNP_DeletePortMapping(s.controlUrl.c_str(), s.serviceType.c_str(), portStr.c_str(), "UDP", nullptr);
+			const int ret = UPNP_DeletePortMapping(s.controlUrl.c_str(), s.serviceType.c_str(), portStr.c_str(), protocol, nullptr);
+			if (ret != UPNPCOMMAND_SUCCESS)
+			{
+				spdlog::warn("UPnP: DeletePortMapping failed for {} {}: {} ({})", protocol, port, error_text(ret), ret);
+				failed++;
+			}
 		}
 
-		s.mapped = false;
+		if (failed == 0)
+			spdlog::info("UPnP: removed {} port mapping(s)", s.ownedMappings.size());
+
+		s.ownedMappings.clear();
 	}
 
 	const char* stage_name(Stage stage)

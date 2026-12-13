@@ -1925,6 +1925,16 @@ class DemonwareServerOverride : public Hook
 		UPnP::refresh();
 	}
 
+	// The mappings are added without a lease, so the router keeps them until they're
+	// deleted. WinMain gets back from GameMain_mb on every normal exit (menu, Alt+F4,
+	// closing the window), with the game's own shutdown done but Winsock still up, as
+	// InitNetwork_dest holds its own WSAStartup reference.
+	inline static SafetyHookMid GameMainReturn_hook = {};
+	static void GameMainReturn_dest(SafetyHookContext& ctx)
+	{
+		UPnP::shutdown();
+	}
+
 public:
 	std::string_view description() override
 	{
@@ -1946,6 +1956,9 @@ public:
 	{
 		constexpr int InitNetwork_Addr = 0x5ACB0;
 		InitNetwork = safetyhook::create_inline(Module::exe_ptr(InitNetwork_Addr), InitNetwork_dest);
+
+		constexpr int WinMain_GameMainReturn_Addr = 0x181F4;
+		GameMainReturn_hook = safetyhook::create_mid(Module::exe_ptr(WinMain_GameMainReturn_Addr), GameMainReturn_dest);
 
 		constexpr int bdPlatformSocket__getHostByName_Addr = 0x1349B0;
 		bdPlatformSocket__getHostByName_hook = safetyhook::create_inline(Module::exe_ptr(bdPlatformSocket__getHostByName_Addr), destination);
