@@ -62,17 +62,32 @@ ogg = { git = "https://github.com/xiph/ogg", tag = "v1.3.6" }
 flac = { git = "https://github.com/xiph/flac", tag = "1.5.0" }
 miniupnpc = { git = "https://github.com/miniupnp/miniupnp", tag = "miniupnpc_2_3_5", subdir = "miniupnpc" }
 jsoncpp = { git = "https://github.com/open-source-parsers/jsoncpp.git", tag = "1.9.8" }
-zlib = { git = "https://github.com/madler/zlib", tag = "v1.3.2" }
 sdl = { git = "https://github.com/libsdl-org/SDL", tag = "release-3.4.22" }
 
-# Chat only connects over plain ws://, with no compression, so TLS and zlib stay off.
-# zlib would also need find_package(ZLIB), which the fetched zlib above doesn't provide.
+# Static zlib only, for IXWebSocket's permessage-deflate compression.
+[fetch-content.zlib]
+git = "https://github.com/madler/zlib"
+tag = "v1.3.2"
+cmake-before = """
+set(ZLIB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
+"""
+
+# Chat connects over plain ws://, so TLS stays off.
+# IXWebSocket finds zlib with find_package(ZLIB). With ZLIB::ZLIB already defined and the
+# cache variables FindZLIB looks for filled in, it reports the zlib fetched above as found
+# and uses that target instead of searching the system.
 [fetch-content.ixwebsocket]
 git = "https://github.com/machinezone/IXWebSocket"
 tag = "v13.0.0"
 cmake-before = """
+add_library(ZLIB::ZLIB ALIAS zlibstatic)
+set(ZLIB_INCLUDE_DIR "${zlib_SOURCE_DIR}" CACHE PATH "" FORCE)
+set(ZLIB_LIBRARY zlibstatic CACHE STRING "" FORCE)
+
 set(USE_TLS OFF CACHE BOOL "" FORCE)
-set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB ON CACHE BOOL "" FORCE)
 set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
 """
 

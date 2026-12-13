@@ -111,15 +111,6 @@ FetchContent_Declare(jsoncpp
 )
 FetchContent_MakeAvailable(jsoncpp)
 
-message(STATUS "Fetching zlib (v1.3.2)...")
-FetchContent_Declare(zlib
-	GIT_REPOSITORY
-		"https://github.com/madler/zlib"
-	GIT_TAG
-		v1.3.2
-)
-FetchContent_MakeAvailable(zlib)
-
 message(STATUS "Fetching sdl (release-3.4.22)...")
 FetchContent_Declare(sdl
 	GIT_REPOSITORY
@@ -129,8 +120,25 @@ FetchContent_Declare(sdl
 )
 FetchContent_MakeAvailable(sdl)
 
+set(ZLIB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
+
+message(STATUS "Fetching zlib (v1.3.2)...")
+FetchContent_Declare(zlib
+	GIT_REPOSITORY
+		"https://github.com/madler/zlib"
+	GIT_TAG
+		v1.3.2
+)
+FetchContent_MakeAvailable(zlib)
+
+add_library(ZLIB::ZLIB ALIAS zlibstatic)
+set(ZLIB_INCLUDE_DIR "${zlib_SOURCE_DIR}" CACHE PATH "" FORCE)
+set(ZLIB_LIBRARY zlibstatic CACHE STRING "" FORCE)
+
 set(USE_TLS OFF CACHE BOOL "" FORCE)
-set(USE_ZLIB OFF CACHE BOOL "" FORCE)
+set(USE_ZLIB ON CACHE BOOL "" FORCE)
 set(IXWEBSOCKET_INSTALL OFF CACHE BOOL "" FORCE)
 
 message(STATUS "Fetching ixwebsocket (v13.0.0)...")
