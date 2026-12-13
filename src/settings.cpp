@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <stdexcept>
 
 #include <spdlog/spdlog.h>
@@ -17,6 +18,17 @@ extern void CDSwitcher_ReadIni(const std::filesystem::path& iniPath); // hooks_a
 
 namespace Settings
 {
+	// true/yes/1 or false/no/0, for bools and for int settings that used to be bools.
+	static std::optional<bool> parse_bool(std::string_view text)
+	{
+		const std::string s(text);
+		if (!_stricmp(s.c_str(), "true") || !_stricmp(s.c_str(), "yes") || s == "1")
+			return true;
+		if (!_stricmp(s.c_str(), "false") || !_stricmp(s.c_str(), "no") || s == "0")
+			return false;
+		return std::nullopt;
+	}
+
 	std::vector<SettingBase*>& SettingBase::registry()
 	{
 		static std::vector<SettingBase*> settings;
@@ -90,25 +102,21 @@ namespace Settings
 			}
 			else if constexpr (std::is_same_v<T, bool>)
 			{
-				if (!_stricmp(std::string(text).c_str(), "true") ||
-					!_stricmp(std::string(text).c_str(), "yes") ||
-					text == "1")
-				{
-					value_ = true;
-				}
-				else if (!_stricmp(std::string(text).c_str(), "false") ||
-					!_stricmp(std::string(text).c_str(), "no") ||
-					text == "0")
-				{
-					value_ = false;
-				}
-				else
-				{
+				const std::optional<bool> parsed = parse_bool(text);
+				if (!parsed)
 					return false;
-				}
+				value_ = *parsed;
 			}
 			else if constexpr (std::is_integral_v<T>)
 			{
+				if (const std::optional<bool> parsed = parse_bool(text))
+				{
+					value_ = static_cast<T>(*parsed);
+					if (hasRange_)
+						value_ = std::clamp(value_, range_.min, range_.max);
+					return true;
+				}
+
 				std::string s(text);
 				size_t pos = 0;
 
@@ -155,6 +163,15 @@ namespace Settings
 		// isn't in the file, so a setting missing from one INI keeps whatever an
 		// earlier INI or its own default left it at.
 		value_ = ini.Get<T>(std::string(section()), std::string(key()), value_);
+
+		// An int setting that used to be a bool still finds true or false in older INIs.
+		if constexpr (std::is_same_v<T, int>)
+		{
+			std::string missing;
+			const std::string text = ini.Get<std::string>(std::string(section()), std::string(key()), missing);
+			if (const std::optional<bool> parsed = parse_bool(text))
+				value_ = *parsed ? 1 : 0;
+		}
 
 		if constexpr (!std::is_same_v<T, std::string>)
 		{

@@ -3,6 +3,11 @@
 #include <shellapi.h>
 #include <atomic>
 #include <intrin.h>
+#include <algorithm>
+#include <cmath>
+#include <span>
+#include <unordered_map>
+#include <vector>
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
@@ -22,8 +27,11 @@ namespace Settings
 	Setting<bool> FixLensFlarePath{ "Bugfixes", "FixLensFlarePath", true,
 		"Game tries to load in lens flare data from common/, but the game files have it inside media/, causing lens flare "
 		"not to be drawn. If lens flare is still present inside media/ then this will just patch game to load it from there instead." };
-	Setting<bool> FixIncorrectShading{ "Bugfixes", "FixIncorrectShading", true,
-		"Fixes incorrect shading on cutscene characters & certain stage models." };
+	Setting<int> FixIncorrectShading{ "Bugfixes", "FixIncorrectShading", 1,
+		"Fixes incorrect shading on cutscene characters & certain stage models.\n"
+		"Full should be most console accurate but increases number of draw calls.\n"
+		"Cheap needs less draw calls but might not be as accurate.",
+		{ "Disabled", "Full", "Cheap" } };
 	Setting<bool> FixSpecularSign{ "Bugfixes", "FixSpecularSign", true,
 		"Fixes the car shine: the specular highlights were worked out for the side of the car facing away from the light, "
 		"so they rarely showed. Also lets mesh materials (the F50's rear grille) mask their highlight with the mesh pattern, "
@@ -149,76 +157,430 @@ public:
 };
 FixParticleRendering FixParticleRendering::instance;
 																							
-// Materials with the M_MA_DOUBLESIDE_LIGHTING attribute (cutscene characters, some stage
-// models) take their lighting from the VSULT_TWOSIDE_* fragments of the VsUnit_Lighting
-// table. The arcade lights both faces of these and lets the hardware pick per triangle:
-// the front colour uses the normal as is, the back colour the negated normal. The game's
-// vertex shaders are vs_2_0, which has no back colour output, and its TWOSIDE fragments
-// hold only the back face half, so every face is lit as if seen from behind.
+// Materials with the M_MA_DOUBLESIDE_LIGHTING attribute (cutscene characters, tree
+// billboards and other stage models) light both faces. The arcade uses OpenGL two-sided
+// lighting for these: each triangle is lit as a front or back face depending on which way
+// it faces on screen, the back face with the normal negated. The game's vs_2_0 shaders have
+// no back colour, and its VSULT_TWOSIDE_* lighting fragments only hold the back face half,
+// so every face is lit as if seen from behind.
 //
-// The replacements pick the side in the vertex shader instead: the normal is turned to
-// face the camera, then lit with the arcade's front face code. A vertex whose normal
-// points away from the camera belongs to a face seen from behind, so this matches the
-// arcade everywhere but on triangles that straddle a silhouette.
+// Each two-sided draw is split in two to match, culling picking the faces for each pass:
+// back faces with the game's own shader, then front faces with a copy of it built from the
+// matching VSULT_DOUBLE_* fragment.
+//
+// This relies on the winding, which PC models have wrong in some places for some reason,
+// seems when their strips were rebuilt from the Xbox ones,  a few triangles came out reversed 
+// (the male driver's collar in the endings), lighting them as back faces while they face the camera.
+//
+// The first time a two-sided range is drawn its triangles are checked against their vertex
+// normals, and if a few point clearly the other way it's drawn from a triangle list with
+// those reversed. Tree billboards have normals that don't follow their faces at all, so
+// a range is only changed when such triangles are a small minority of it.
+//
+// The older FixIncorrectShading fix that changed TWOSIDE shading into DOUBLESIDE is also
+// included as a "Cheap" option, where the split draw isn't ideal (or where we want to compare with
+// the old fix)
 class FixIncorrectShading : public Hook
 {
-	// Both run after the VsUnit_Position fragments, which leave the object space position
-	// in r11 and normal in r10, and the VsUnit_Diffuse ones, which leave the material
-	// colours in r8 and r9. r4 holds the normal turned to face the camera: no later
-	// fragment reads r4, and r10 stays untouched for the texture coordinate fragments.
-	// c0 is (0, 0, 0, 1), c17 the eye position and c37 the light direction.
-	static constexpr uint32_t TwoSideLambert[] = {
-		0xFFFE0101,                                                  // vs_1_1
-		0x00000002, 0x800F0000, 0x80E4000B, 0xA1E40011,              // add r0, r11, -c17
-		0x00000008, 0x80010004, 0x80E4000A, 0x80E40000,              // dp3 r4.x, r10, r0
-		0x0000000C, 0x80010004, 0x80000004, 0xA0000000,              // slt r4.x, r4.x, c0.x
-		0x00000002, 0x80010004, 0x80000004, 0x80000004,              // add r4.x, r4.x, r4.x
-		0x00000002, 0x80010004, 0x80000004, 0xA1FF0000,              // add r4.x, r4.x, -c0.w
-		0x00000005, 0x80070004, 0x80E4000A, 0x80000004,              // mul r4.xyz, r10, r4.x
-		0x00000008, 0x80010005, 0x81E40004, 0xA0E40025,              // dp3 r5.x, -r4, c37
-		0x00000005, 0x800F0002, 0x80E40009, 0xA0E40015,              // mul r2, r9, c21
-		0x0000000B, 0x800F0000, 0x80000005, 0xA0E40000,              // max r0, r5.x, c0
-		0x00000005, 0x800F0001, 0x80000005, 0xA0E4001A,              // mul r1, r5.x, c26
-		0x00000002, 0x800F0001, 0x80E40001, 0xA0E4001B,              // add r1, r1, c27
-		0x00000004, 0x800F0001, 0x80E40001, 0x80E40008, 0xA0E40014,  // mad r1, r1, r8, c20
-		0x00000005, 0x800F0001, 0x80E40001, 0xA0E40010,              // mul r1, r1, c16
-		0x00000004, 0xD00F0000, 0x80E40000, 0x80E40002, 0x80E40001,  // mad oD0, r0, r2, r1
-		0x00000001, 0xD00F0001, 0xA0000000,                          // mov oD1, c0.x
-		0x0000FFFF,                                                  // end
+	// VsUnit_Lighting: 0 DOUBLE_LAMBERT, 1 DOUBLE_SPECULAR, 2 TWOSIDE_LAMBERT, 3 TWOSIDE_SPECULAR
+	static constexpr int VsUnitLighting_Addr = 0x33F044;
+	static constexpr std::pair<int, int> TwoSideToFront[] = { { 3, 1 }, { 2, 0 } };
+
+	static constexpr int CreateVertexShader_Return_Addr = 0xF5C0; // in sub_40F4E0, after the call
+	static constexpr int StoreIndexBuffer_Addr = 0x2E759;         // in ReadObjectFile, new buffer in esi
+	static constexpr int SetMaterialStructure_Addr = 0x8C80;
+	static constexpr int DrawIndexedPrimitive_CallAddrs[] = { 0x495B, 0x5ECF }; // PutModel, DrawStoredModel_Internal
+	static constexpr int DrawEntry_InvertModel_Offset = 0x34;
+	static constexpr int Material_Attrib_Offset = 4;
+	static constexpr uint32_t MatAttrib_TwoSideLighting = 0x04; // the bit vsDecideShaderCombination picks TWOSIDE on
+
+	// A triangle is reversed when its face normal and summed vertex normal are further
+	// apart than 120 degrees; the collar's are all past 150.
+	static constexpr float ReversedCos = -0.5f;
+	static constexpr int MaxReversedPercent = 25;
+
+	// The game's two-sided shader -> its front face copy.
+	inline static std::unordered_map<IDirect3DVertexShader9*, IDirect3DVertexShader9*> FrontShaders;
+
+	struct FixedRange
+	{
+		D3DPRIMITIVETYPE type;
+		INT baseVertex;
+		UINT startIndex;
+		UINT primitiveCount;
+		IDirect3DIndexBuffer9* list; // nullptr when the range needs no change
+		UINT triangles;
+	};
+	inline static std::unordered_map<IDirect3DIndexBuffer9*, std::vector<FixedRange>> FixedRanges;
+
+	// Set for each material just before it's drawn. Mirrored models flip which winding
+	// counts as front, as ChangeMatAttribute does for single-sided materials.
+	inline static bool MaterialTwoSided = false;
+	inline static bool ModelMirrored = false;
+
+	// A fragment's tokens without its version token and end marker, as Sumo_ShaderCombine
+	// copies them into a shader.
+	// The table is read when a model's shaders are joined as it loads.
+	static void ApplyCheap()
+	{
+		auto** table = Module::exe_ptr<const uint32_t*>(VsUnitLighting_Addr);
+		static TogglePatch lambertPatch = TogglePatch::value(&table[2], table[0]);
+		static TogglePatch specularPatch = TogglePatch::value(&table[3], table[1]);
+
+		const bool enable = Settings::FixIncorrectShading == 2;
+		lambertPatch.set(enable);
+		specularPatch.set(enable);
+	}
+
+	static std::span<const uint32_t> FragmentBody(int entry)
+	{
+		const uint32_t* fragment = *Module::exe_ptr<const uint32_t*>(VsUnitLighting_Addr + entry * 4);
+		size_t count = 0;
+		while (fragment[1 + count] != 0x0000FFFF)
+			count++;
+		return { fragment + 1, count };
+	}
+
+	// Every joined vertex shader is created here, with its tokens in ebp and the slot it was
+	// written to in esi. A slot can be handed a pointer a released shader used before, so any
+	// copy kept for that pointer goes first.
+	inline static SafetyHookMid CreateVertexShader_hook{};
+	static void CreateVertexShader_dest(SafetyHookContext& ctx)
+	{
+		if (FAILED(HRESULT(ctx.eax)))
+			return;
+
+		IDirect3DVertexShader9* shader = *reinterpret_cast<IDirect3DVertexShader9**>(ctx.esi);
+		if (auto it = FrontShaders.find(shader); it != FrontShaders.end())
+		{
+			it->second->Release();
+			FrontShaders.erase(it);
+		}
+
+		if (Settings::FixIncorrectShading != 1)
+			return;
+
+		const uint32_t* tokens = reinterpret_cast<const uint32_t*>(ctx.ebp);
+		size_t count = 0;
+		while (tokens[count] != 0x0000FFFF)
+			count++;
+		const std::span<const uint32_t> code(tokens, count + 1);
+
+		for (const auto& [twoSide, single] : TwoSideToFront)
+		{
+			const std::span<const uint32_t> back = FragmentBody(twoSide);
+			auto at = std::search(code.begin(), code.end(), back.begin(), back.end());
+			if (at == code.end())
+				continue;
+
+			const std::span<const uint32_t> front = FragmentBody(single);
+			std::vector<uint32_t> frontCode(code.begin(), at);
+			frontCode.insert(frontCode.end(), front.begin(), front.end());
+			frontCode.insert(frontCode.end(), at + back.size(), code.end());
+
+			IDirect3DVertexShader9* frontShader = nullptr;
+			if (SUCCEEDED(Game::D3DDevice()->CreateVertexShader(reinterpret_cast<const DWORD*>(frontCode.data()), &frontShader)))
+				FrontShaders[shader] = frontShader;
+			else
+				spdlog::error("FixIncorrectShading: front face copy of a two-sided shader failed to create");
+			return;
+		}
+	}
+
+	// A new model index buffer can reuse the pointer of one released earlier.
+	inline static SafetyHookMid StoreIndexBuffer_hook{};
+	static void StoreIndexBuffer_dest(SafetyHookContext& ctx)
+	{
+		auto it = FixedRanges.find(reinterpret_cast<IDirect3DIndexBuffer9*>(ctx.esi));
+		if (it == FixedRanges.end())
+			return;
+		for (FixedRange& range : it->second)
+			if (range.list)
+				range.list->Release();
+		FixedRanges.erase(it);
+	}
+
+	// SetMaterialStructure(TDrawEntry* in ecx, MaterialList* on the stack), at its entry.
+	inline static SafetyHookMid SetMaterialStructure_hook{};
+	static void SetMaterialStructure_dest(SafetyHookContext& ctx)
+	{
+		if (Settings::FixIncorrectShading != 1)
+		{
+			MaterialTwoSided = false;
+			return;
+		}
+
+		const uint8_t* drawEntry = reinterpret_cast<const uint8_t*>(ctx.ecx);
+		const uint8_t* material = *reinterpret_cast<const uint8_t**>(ctx.esp + 4);
+		const uint32_t attrib = *reinterpret_cast<const uint32_t*>(material + Material_Attrib_Offset);
+
+		MaterialTwoSided = (attrib & MatAttrib_TwoSideLighting) != 0;
+		ModelMirrored = (drawEntry[DrawEntry_InvertModel_Offset] & 1) != 0;
+	}
+
+	// Locks a stream's whole vertex buffer for reading; the caller unlocks and releases it.
+	struct LockedStream
+	{
+		IDirect3DVertexBuffer9* buffer = nullptr;
+		const uint8_t* data = nullptr;
+		UINT offset = 0;
+		UINT stride = 0;
+		UINT size = 0;
+
+		bool lock(IDirect3DDevice9* device, UINT stream)
+		{
+			if (FAILED(device->GetStreamSource(stream, &buffer, &offset, &stride)) || !buffer || !stride)
+				return false;
+			D3DVERTEXBUFFER_DESC desc;
+			void* p = nullptr;
+			if (FAILED(buffer->GetDesc(&desc)) || FAILED(buffer->Lock(0, 0, &p, D3DLOCK_READONLY)))
+				return false;
+			data = static_cast<const uint8_t*>(p);
+			size = desc.Size;
+			return true;
+		}
+
+		~LockedStream()
+		{
+			if (!buffer)
+				return;
+			if (data)
+				buffer->Unlock();
+			buffer->Release();
+		}
+
+		const float* element(UINT vertex, WORD elementOffset) const
+		{
+			const size_t at = size_t(offset) + size_t(vertex) * stride + elementOffset;
+			if (at + 12 > size)
+				return nullptr;
+			return reinterpret_cast<const float*>(data + at);
+		}
 	};
 
-	static constexpr uint32_t TwoSideSpecular[] = {
-		0xFFFE0101,                                                  // vs_1_1
-		0x00000002, 0x800F0000, 0x80E4000B, 0xA1E40011,              // add r0, r11, -c17
-		0x00000008, 0x80080001, 0x80E40000, 0x80E40000,              // dp3 r1.w, r0, r0
-		0x00000001, 0x80080005, 0xA0FF0020,                          // mov r5.w, c32.w
-		0x00000007, 0x80080001, 0x80FF0001,                          // rsq r1.w, r1.w
-		0x00000005, 0x800F0002, 0x80E40000, 0x80FF0001,              // mul r2, r0, r1.w
-		0x00000008, 0x80010004, 0x80E4000A, 0x80E40002,              // dp3 r4.x, r10, r2
-		0x0000000C, 0x80010004, 0x80000004, 0xA0000000,              // slt r4.x, r4.x, c0.x
-		0x00000002, 0x80010004, 0x80000004, 0x80000004,              // add r4.x, r4.x, r4.x
-		0x00000002, 0x80010004, 0x80000004, 0xA1FF0000,              // add r4.x, r4.x, -c0.w
-		0x00000005, 0x80070004, 0x80E4000A, 0x80000004,              // mul r4.xyz, r10, r4.x
-		0x00000002, 0x800F0000, 0x80E40002, 0xA0E40025,              // add r0, r2, c37
-		0x00000008, 0x80080001, 0x80E40000, 0x80E40000,              // dp3 r1.w, r0, r0
-		0x00000007, 0x80080001, 0x80FF0001,                          // rsq r1.w, r1.w
-		0x00000005, 0x800F0003, 0x80E40000, 0x80FF0001,              // mul r3, r0, r1.w
-		0x00000008, 0x80020005, 0x81E40004, 0x80E40003,              // dp3 r5.y, -r4, r3
-		0x00000008, 0x80010005, 0x81E40004, 0xA0E40025,              // dp3 r5.x, -r4, c37
-		0x0000000B, 0x800F0000, 0x80000005, 0xA0E40000,              // max r0, r5.x, c0
-		0x00000005, 0x800F0001, 0x80000005, 0xA0E4001A,              // mul r1, r5.x, c26
-		0x00000002, 0x800F0001, 0x80E40001, 0xA0E4001B,              // add r1, r1, c27
-		0x00000004, 0x800F0001, 0x80E40001, 0x80E40008, 0xA0E40014,  // mad r1, r1, r8, c20
-		0x00000005, 0x800F0001, 0x80E40001, 0xA0E40010,              // mul r1, r1, c16
-		0x00000005, 0x800F0002, 0x80E40009, 0xA0E40015,              // mul r2, r9, c21
-		0x00000004, 0xD00F0000, 0x80E40000, 0x80E40002, 0x80E40001,  // mad oD0, r0, r2, r1
-		0x00000010, 0x800F0000, 0x80E40005,                          // lit r0, r5
-		0x00000005, 0xD0070001, 0x80AA0000, 0xA0E40020,              // mul oD1.xyz, r0.z, c32
-		0x0000FFFF,                                                  // end
-	};
+	// The range's triangles in their drawn winding, as a triangle list.
+	static bool ReadTriangles(IDirect3DIndexBuffer9* indices, D3DPRIMITIVETYPE type, UINT startIndex,
+		UINT primitiveCount, std::vector<uint16_t>& triangles)
+	{
+		if (type != D3DPT_TRIANGLESTRIP && type != D3DPT_TRIANGLELIST)
+			return false;
 
-	static constexpr int VSULT_TWOSIDE_LAMBERT_Pointer = 0x33F04C;
-	static constexpr int VSULT_TWOSIDE_SPECULAR_Pointer = 0x33F050;
+		D3DINDEXBUFFER_DESC desc;
+		if (FAILED(indices->GetDesc(&desc)) || desc.Format != D3DFMT_INDEX16)
+			return false;
+
+		const UINT count = type == D3DPT_TRIANGLESTRIP ? primitiveCount + 2 : primitiveCount * 3;
+		if ((size_t(startIndex) + count) * 2 > desc.Size)
+			return false;
+
+		void* p = nullptr;
+		if (FAILED(indices->Lock(startIndex * 2, count * 2, &p, D3DLOCK_READONLY)))
+			return false;
+		const uint16_t* idx = static_cast<const uint16_t*>(p);
+
+		for (UINT i = 0; i < primitiveCount; i++)
+		{
+			uint16_t a, b, c;
+			if (type == D3DPT_TRIANGLELIST)
+				a = idx[i * 3], b = idx[i * 3 + 1], c = idx[i * 3 + 2];
+			else if (i & 1)
+				a = idx[i], b = idx[i + 2], c = idx[i + 1];
+			else
+				a = idx[i], b = idx[i + 1], c = idx[i + 2];
+
+			if (a == b || b == c || a == c)
+				continue;
+			triangles.insert(triangles.end(), { a, b, c });
+		}
+
+		indices->Unlock();
+		return true;
+	}
+
+	static FixedRange BuildFixedRange(IDirect3DDevice9* device, IDirect3DIndexBuffer9* indices,
+		D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primitiveCount)
+	{
+		FixedRange range{ type, baseVertex, startIndex, primitiveCount, nullptr, 0 };
+
+		std::vector<uint16_t> triangles;
+		if (!ReadTriangles(indices, type, startIndex, primitiveCount, triangles) || triangles.empty())
+			return range;
+
+		IDirect3DVertexDeclaration9* decl = nullptr;
+		if (FAILED(device->GetVertexDeclaration(&decl)) || !decl)
+			return range;
+		D3DVERTEXELEMENT9 elements[MAXD3DDECLLENGTH + 1];
+		UINT numElements = 0;
+		const bool gotElements = SUCCEEDED(decl->GetDeclaration(elements, &numElements));
+		decl->Release();
+		if (!gotElements)
+			return range;
+
+		const D3DVERTEXELEMENT9* position = nullptr;
+		const D3DVERTEXELEMENT9* normal = nullptr;
+		for (UINT i = 0; i < numElements && elements[i].Stream != 0xFF; i++)
+		{
+			const D3DVERTEXELEMENT9& e = elements[i];
+			if (e.UsageIndex != 0 || e.Type != D3DDECLTYPE_FLOAT3)
+				continue;
+			if (e.Usage == D3DDECLUSAGE_POSITION && !position)
+				position = &e;
+			else if (e.Usage == D3DDECLUSAGE_NORMAL && !normal)
+				normal = &e;
+		}
+		if (!position || !normal)
+			return range;
+
+		LockedStream positionStream, normalStream;
+		if (!positionStream.lock(device, position->Stream))
+			return range;
+		const LockedStream* normals = &positionStream;
+		if (normal->Stream != position->Stream)
+		{
+			if (!normalStream.lock(device, normal->Stream))
+				return range;
+			normals = &normalStream;
+		}
+
+		size_t reversed = 0;
+		std::vector<bool> reverse(triangles.size() / 3);
+		for (size_t t = 0; t < reverse.size(); t++)
+		{
+			const float* p[3];
+			const float* n[3];
+			for (int k = 0; k < 3; k++)
+			{
+				const UINT vertex = UINT(INT(triangles[t * 3 + k]) + baseVertex);
+				p[k] = positionStream.element(vertex, position->Offset);
+				n[k] = normals->element(vertex, normal->Offset);
+				if (!p[k] || !n[k])
+					return range;
+			}
+
+			const float e1[3] = { p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2] };
+			const float e2[3] = { p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2] };
+			const float face[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+			const float sum[3] = { n[0][0] + n[1][0] + n[2][0], n[0][1] + n[1][1] + n[2][1], n[0][2] + n[1][2] + n[2][2] };
+
+			const float dot = face[0] * sum[0] + face[1] * sum[1] + face[2] * sum[2];
+			const float lengths = std::sqrt((face[0] * face[0] + face[1] * face[1] + face[2] * face[2]) *
+				(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]));
+			if (lengths > 0.f && dot < ReversedCos * lengths)
+			{
+				reverse[t] = true;
+				reversed++;
+			}
+		}
+
+		if (reversed == 0 || reversed * 100 > reverse.size() * MaxReversedPercent)
+			return range;
+
+		for (size_t t = 0; t < reverse.size(); t++)
+			if (reverse[t])
+				std::swap(triangles[t * 3 + 1], triangles[t * 3 + 2]);
+
+		const UINT bytes = UINT(triangles.size() * sizeof(uint16_t));
+		IDirect3DIndexBuffer9* list = nullptr;
+		void* p = nullptr;
+		if (FAILED(device->CreateIndexBuffer(bytes, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &list, nullptr)))
+			return range;
+		if (FAILED(list->Lock(0, bytes, &p, 0)))
+		{
+			list->Release();
+			return range;
+		}
+		memcpy(p, triangles.data(), bytes);
+		list->Unlock();
+
+		range.list = list;
+		range.triangles = UINT(reverse.size());
+		return range;
+	}
+
+	static const FixedRange& GetFixedRange(IDirect3DDevice9* device, IDirect3DIndexBuffer9* indices,
+		D3DPRIMITIVETYPE type, INT baseVertex, UINT startIndex, UINT primitiveCount)
+	{
+		std::vector<FixedRange>& ranges = FixedRanges[indices];
+		for (const FixedRange& range : ranges)
+			if (range.type == type && range.baseVertex == baseVertex && range.startIndex == startIndex && range.primitiveCount == primitiveCount)
+				return range;
+
+		const FixedRange range = BuildFixedRange(device, indices, type, baseVertex, startIndex, primitiveCount);
+		if (range.list)
+			spdlog::debug("FixIncorrectShading: reversed wrongly wound triangles in a range of {} triangles", range.triangles);
+		return ranges.emplace_back(range);
+	}
+
+	// Stands in for the model draw calls. A material with two-sided lighting is drawn with
+	// culling off; with culling on only its front faces can show, so they get the front
+	// shader alone.
+	static HRESULT __stdcall DrawIndexedPrimitive_dest(IDirect3DDevice9* device, D3DPRIMITIVETYPE type,
+		INT baseVertex, UINT minIndex, UINT numVertices, UINT startIndex, UINT primitiveCount)
+	{
+		if (!MaterialTwoSided || Settings::FixIncorrectShading != 1)
+			return device->DrawIndexedPrimitive(type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
+
+		IDirect3DVertexShader9* shader = nullptr;
+		device->GetVertexShader(&shader);
+		const auto it = shader ? FrontShaders.find(shader) : FrontShaders.end();
+		if (it == FrontShaders.end())
+		{
+			if (shader)
+				shader->Release();
+			return device->DrawIndexedPrimitive(type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
+		}
+
+		IDirect3DIndexBuffer9* indices = nullptr;
+		device->GetIndices(&indices);
+		const FixedRange* fixed = indices ? &GetFixedRange(device, indices, type, baseVertex, startIndex, primitiveCount) : nullptr;
+		if (fixed && !fixed->list)
+			fixed = nullptr;
+
+		if (fixed)
+			device->SetIndices(fixed->list);
+		auto draw = [&]
+		{
+			if (fixed)
+				return device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, baseVertex, minIndex, numVertices, 0, fixed->triangles);
+			return device->DrawIndexedPrimitive(type, baseVertex, minIndex, numVertices, startIndex, primitiveCount);
+		};
+
+		DWORD cullMode = D3DCULL_NONE;
+		device->GetRenderState(D3DRS_CULLMODE, &cullMode);
+
+		HRESULT result;
+		if (cullMode != D3DCULL_NONE)
+		{
+			device->SetVertexShader(it->second);
+			result = draw();
+		}
+		else
+		{
+			// D3DCULL_CW removes back faces for the game's models, D3DCULL_CCW when mirrored.
+			const DWORD cullBack = ModelMirrored ? D3DCULL_CCW : D3DCULL_CW;
+			const DWORD cullFront = ModelMirrored ? D3DCULL_CW : D3DCULL_CCW;
+
+			// Back faces first, so blended front faces land on top of them.
+			device->SetRenderState(D3DRS_CULLMODE, cullFront);
+			result = draw();
+
+			device->SetRenderState(D3DRS_CULLMODE, cullBack);
+			device->SetVertexShader(it->second);
+			const HRESULT frontResult = draw();
+			if (FAILED(frontResult))
+				result = frontResult;
+
+			device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+		}
+
+		if (fixed)
+			device->SetIndices(indices);
+		if (indices)
+			indices->Release();
+		device->SetVertexShader(shader);
+		shader->Release();
+		return result;
+	}
 
 public:
 	std::string_view description() override
@@ -228,18 +590,27 @@ public:
 
 	void declare_settings() override
 	{
-		Settings::FixIncorrectShading.watch([this] { apply(); });
+		Settings::FixIncorrectShading.watch([] { ApplyCheap(); });
 	}
 
 	bool apply() override
 	{
-		// The pointers are only read when a model's shaders are joined, as it loads, so
-		// a change shows on models loaded afterwards and not on ones already on screen.
-		static TogglePatch lambertPatch = TogglePatch::value(Module::exe_ptr(VSULT_TWOSIDE_LAMBERT_Pointer), &TwoSideLambert[0]);
-		static TogglePatch specularPatch = TogglePatch::value(Module::exe_ptr(VSULT_TWOSIDE_SPECULAR_Pointer), &TwoSideSpecular[0]);
+		ApplyCheap();
 
-		lambertPatch.set(Settings::FixIncorrectShading);
-		specularPatch.set(Settings::FixIncorrectShading);
+		// Front copies are only made while the setting is Full, so switching to Full
+		// shows on models loaded afterwards; switching away shows immediately.
+		CreateVertexShader_hook = safetyhook::create_mid(Module::exe_ptr(CreateVertexShader_Return_Addr), CreateVertexShader_dest);
+		StoreIndexBuffer_hook = safetyhook::create_mid(Module::exe_ptr(StoreIndexBuffer_Addr), StoreIndexBuffer_dest);
+		SetMaterialStructure_hook = safetyhook::create_mid(Module::exe_ptr(SetMaterialStructure_Addr), SetMaterialStructure_dest);
+		if (!CreateVertexShader_hook || !StoreIndexBuffer_hook || !SetMaterialStructure_hook)
+			return false;
+
+		for (int addr : DrawIndexedPrimitive_CallAddrs)
+		{
+			// call dword ptr [reg+148h], six bytes: a direct call plus a nop
+			Memory::VP::InjectHook(Module::exe_ptr(addr), DrawIndexedPrimitive_dest, Memory::HookType::Call);
+			Memory::VP::Nop(Module::exe_ptr(addr + 5), 1);
+		}
 
 		return true;
 	}
