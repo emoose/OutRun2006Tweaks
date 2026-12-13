@@ -772,6 +772,7 @@ class HUDArcadeLayout : public Hook
 		{ 0xBE518, 8, true, 25.0f, false },  // Time Attack AT label 0x2C00A9
 		{ 0xB908C, 0, false, 17.0f, false }, // manual REV label 0x2C00D3 (0x42D280, int y just pushed; the call itself is hooked
 		{ 0xB90A9, 0, false, 17.0f, false }, //   by UI scaling), and its shift lamp 0x2C0115: with the dial
+		{ 0xB90EF, 0, false, 17.0f, false }, //   lit shift lamp 0x30002 (0x42D5F0, int y 0x12 just pushed), on the lamp
 		{ 0xBCDF7, 8, true, 0.0f, true },    // Heart Attack girlfriend 0x2C006D (HeartAttackGirlfriendOffsetY)
 	};
 	static constexpr int FrameCall = 0xBEBD4;  // put 0x2C0030 (HUD frame: labels + heart x)
