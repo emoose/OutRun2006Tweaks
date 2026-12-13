@@ -127,19 +127,22 @@ public:
 
 		link_centred("https://github.com/emoose/OutRun2006Tweaks", "https://github.com/emoose/OutRun2006Tweaks");
 
-		link_centred("https://ko-fi.com/emoose", "https://ko-fi.com/emoose");
+		ImGui::Dummy(ImVec2(0.0f, lineHeight * 0.5f));
+		text_centred_dim("Thanks to jpviegas81 for contributions!");
+		ImGui::Dummy(ImVec2(0.0f, lineHeight * 0.5f));
 
 		const float measure = min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 34.0f);
 		const float margin = (ImGui::GetContentRegionAvail().x - measure) * 0.5f;
 
-		text_centred("OutRun2006Tweaks is free and open-source software, licensed under the MIT License.");
+		text_centred("OutRun2006Tweaks is free and open-source software, licensed under the GNU GPLv3.");
 
 		ImGui::Indent(margin);
 		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + measure);
-		ImGui::TextUnformatted("Online services for multiplayer/leaderboards/ghost downloads are also free, but run on servers paid for out of pocket, so keeping them online is an ongoing cost.");
-		ImGui::TextUnformatted("If any of this has added something to your time with the game, a coffee goes a long way towards keeping it all running.");
+		ImGui::TextUnformatted("Online play, leaderboards and ghost downloads are free, but the servers behind them are paid for out of pocket. If you've enjoyed these Tweaks, a coffee would help keep those online!");
 		ImGui::PopTextWrapPos();
 		ImGui::Unindent(margin);
+
+		link_centred("https://ko-fi.com/emoose", "https://ko-fi.com/emoose");
 	}
 
 	static AboutWindow instance;
