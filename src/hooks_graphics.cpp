@@ -1,3 +1,4 @@
+#define NOMINMAX
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
@@ -31,6 +32,8 @@ namespace Settings
 
 	Setting<bool> UseHiDefCharacters{ "Graphics", "UseHiDefCharacters", true,
 		"Forces hi-def versions of Alberto/Jennifer/Clarissa during gameplay." };
+	Setting<bool> DualQuaternionSkinning{ "Graphics", "DualQuaternionSkinning", false,
+		"Stops characters' shoulders and joints caving in when they raise or bend their arms, and lifts the guys' shoulders with a raised arm." };
 
 	Setting<int> AnisotropicFiltering{ "Graphics", "AnisotropicFiltering", 16,
 		"1 - 16, 0 to leave it at games default.", Range<int>{ 0, 16 } };
@@ -640,7 +643,7 @@ class RestoreSkyGlow : public Hook
 	{
 		// The setup runs even with SkyGlowFactor switched off, so the divisor 
 		// is floored at 1 rather than taken from a setting that can be 0.
-		const int factor = max(1, Settings::SkyGlowFactor.get());
+		const int factor = std::max(1, Settings::SkyGlowFactor.get());
 
 		// Sized here rather than in apply because the render resolution is only
 		// known once the game has read its config.
@@ -2409,3 +2412,589 @@ public:
 	static RestoreBrightnessOption instance;
 };
 RestoreBrightnessOption RestoreBrightnessOption::instance;
+
+// Characters are skinned on the GPU by blending each vertex's bone matrices linearly
+// (disp_body hands DrawObjectVertexBlend_Internal one inverse bind * bone matrix per
+// bone of a blend part). Linear blending collapses a joint that bends far, so a raised
+// arm caves the shoulder in. Dual quaternion blending keeps the volume, and since the
+// game's blend is an affine function of each vertex's bind position, a bind position
+// can be chosen per vertex that the game's own blend carries exactly onto the dual
+// quaternion result: v' = (dqs(v) - b) * inverse(A), with A and b the weighted sums of
+// the bone rotations and translations. Each blend part's vertex buffer is rewritten
+// that way whenever its pose changes. Vertices on a single bone come out unchanged,
+// so the seams with rigid parts stay closed.
+class DualQuaternionSkinning : public Hook
+{
+	// ST_Rd_chara_tbl after add_offset_chara_tbl: +0x4 int16 blend part count, +0x6
+	// int16 skinned bone count, +0xC blend parts, +0x10 int16 bone of each skinned slot,
+	// +0x18 inverse bind matrix of each slot. A blend part is 20 bytes: +0x2 int16 bone
+	// count, +0x4 int16 bones (0x8000 set: matrix comes from disp_body's override array),
+	// +0x10 object id.
+	struct BlendPart
+	{
+		uint16_t unk_0;
+		int16_t bone_count;
+		int16_t bones[6];
+		uint32_t object_id;
+	};
+	static_assert(sizeof(BlendPart) == 20);
+
+	// XMTSET +0x20 OBJECT table; OBJECT (0x3C bytes) +0x8 vertex buffers, one per stream
+	// of each vertex format, +0x18 ObjectHeader (+0x24 vertex format count), +0x30
+	// VtxFormatList (0x2C bytes: +0x0 stream count, +0x1C buffer size, +0x20 FVF,
+	// +0x24 stride, +0x28 shader type)
+	static constexpr int Object_Size = 0x3C;
+	static constexpr int VtxFormat_Size = 0x2C;
+
+	struct Quat { float w, x, y, z; };
+
+	static Quat mul(const Quat& a, const Quat& b)
+	{
+		return { a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+			a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+			a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+			a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w };
+	}
+
+	// Rotation of a row-vector matrix (p' = p * M) as a quaternion acting on column vectors
+	static Quat to_quat(const D3DMATRIX& m)
+	{
+		// column-form rotation is the transpose: r[i][j] = m.m[j][i]
+		float r00 = m._11, r01 = m._21, r02 = m._31;
+		float r10 = m._12, r11 = m._22, r12 = m._32;
+		float r20 = m._13, r21 = m._23, r22 = m._33;
+		float t = r00 + r11 + r22;
+		Quat q;
+		if (t > 0)
+		{
+			float s = sqrtf(t + 1.0f) * 2;
+			q = { 0.25f * s, (r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s };
+		}
+		else if (r00 > r11 && r00 > r22)
+		{
+			float s = sqrtf(1.0f + r00 - r11 - r22) * 2;
+			q = { (r21 - r12) / s, 0.25f * s, (r01 + r10) / s, (r02 + r20) / s };
+		}
+		else if (r11 > r22)
+		{
+			float s = sqrtf(1.0f + r11 - r00 - r22) * 2;
+			q = { (r02 - r20) / s, (r01 + r10) / s, 0.25f * s, (r12 + r21) / s };
+		}
+		else
+		{
+			float s = sqrtf(1.0f + r22 - r00 - r11) * 2;
+			q = { (r10 - r01) / s, (r02 + r20) / s, (r12 + r21) / s, 0.25f * s };
+		}
+		float n = sqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+		return { q.w / n, q.x / n, q.y / n, q.z / n };
+	}
+
+	static void rotate(const Quat& q, const float v[3], float out[3])
+	{
+		float w = q.w, x = q.x, y = q.y, z = q.z;
+		out[0] = (1 - 2 * (y * y + z * z)) * v[0] + 2 * (x * y - w * z) * v[1] + 2 * (x * z + w * y) * v[2];
+		out[1] = 2 * (x * y + w * z) * v[0] + (1 - 2 * (x * x + z * z)) * v[1] + 2 * (y * z - w * x) * v[2];
+		out[2] = 2 * (x * z - w * y) * v[0] + 2 * (y * z + w * x) * v[1] + (1 - 2 * (x * x + y * y)) * v[2];
+	}
+
+	// Row-vector 3x3 inverse; false when too close to singular to trust
+	static bool invert3(const float a[3][3], float out[3][3])
+	{
+		float det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+			- a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+			+ a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+		if (fabsf(det) < 0.05f)
+			return false;
+		float id = 1.0f / det;
+		out[0][0] = (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * id;
+		out[0][1] = (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * id;
+		out[0][2] = (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * id;
+		out[1][0] = (a[1][2] * a[2][0] - a[1][0] * a[2][2]) * id;
+		out[1][1] = (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * id;
+		out[1][2] = (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * id;
+		out[2][0] = (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * id;
+		out[2][1] = (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * id;
+		out[2][2] = (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * id;
+		return true;
+	}
+
+	static D3DMATRIX multiply(const D3DMATRIX& a, const D3DMATRIX& b)
+	{
+		D3DMATRIX r;
+		for (int i = 0; i < 4; i++)
+			for (int j = 0; j < 4; j++)
+				r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j] + a.m[i][3] * b.m[3][j];
+		return r;
+	}
+
+	// One vertex buffer of a blend part: its contents as loaded, what was last written,
+	// the bone matrices that produced it, and which character last drew it.
+	//
+	// Drawing is deferred, so a buffer holds one pose for the whole frame. When two
+	// characters share a model (the ending's crowd), it is put back to its original
+	// vertices for that frame and the next, so they all draw as the game would.
+	struct BufferState
+	{
+		std::vector<uint8_t> pristine;
+		std::vector<uint8_t> written;
+		std::vector<D3DMATRIX> matrices;
+		uint64_t frame = 0;
+		const uint8_t* owner = nullptr;
+		bool sharedThisFrame = false;
+		bool sharedLastFrame = false;
+	};
+	inline static std::unordered_map<IDirect3DVertexBuffer9*, BufferState> buffers;
+	inline static std::vector<uint8_t> scratch;
+
+	// game_main stores the frame's start time here once per loop
+	inline static uint64_t* frameStartTime = nullptr;
+
+	// The character disp_body is drawing, set for the duration of the call
+	inline static uint8_t* curRobMotion = nullptr;
+	inline static uint8_t* curCharaTbl = nullptr;
+
+	inline static uintptr_t RobMotion_get_matrix_Addr = 0;
+	static D3DMATRIX* get_matrix(uint8_t* robMotion, int bone)
+	{
+		using fn_t = D3DMATRIX* (__thiscall*)(uint8_t*, int);
+		return reinterpret_cast<fn_t>(RobMotion_get_matrix_Addr)(robMotion, bone);
+	}
+
+	inline static uint8_t* xmtsets = nullptr;   // XMTSET array, 0x48 bytes each
+
+	// Rewrites the bind positions and normals in out (a copy of pristine) so that the
+	// game's linear blend of mats lands each vertex on its dual quaternion position
+	static void skin_vertices(const uint8_t* pristine, uint8_t* out, uint32_t vertexCount, uint32_t stride,
+		int weightCount, bool hasNormal, int normalOffset, const std::vector<D3DMATRIX>& mats)
+	{
+		int boneCount = int(mats.size());
+		Quat rq[6], dq[6];
+		for (int b = 0; b < boneCount; b++)
+		{
+			rq[b] = to_quat(mats[b]);
+			Quat t = { 0, mats[b]._41, mats[b]._42, mats[b]._43 };
+			Quat d = mul(t, rq[b]);
+			dq[b] = { d.w * 0.5f, d.x * 0.5f, d.y * 0.5f, d.z * 0.5f };
+		}
+
+		for (uint32_t v = 0; v < vertexCount; v++)
+		{
+			uint8_t* vtx = out + v * stride;
+			const float* src = reinterpret_cast<const float*>(pristine + v * stride);
+
+			float w[6];
+			float last = 1.0f;
+			for (int k = 0; k < weightCount; k++)
+			{
+				w[k] = src[3 + k];
+				last -= w[k];
+			}
+			w[weightCount] = last;
+
+			int pivot = 0;
+			for (int k = 1; k < boneCount; k++)
+				if (w[k] > w[pivot])
+					pivot = k;
+
+			Quat r = { 0, 0, 0, 0 }, d = { 0, 0, 0, 0 };
+			float A[3][3] = {}, B[3] = {};
+			for (int k = 0; k < boneCount; k++)
+			{
+				const Quat& q = rq[k];
+				float sign = (q.w * rq[pivot].w + q.x * rq[pivot].x + q.y * rq[pivot].y + q.z * rq[pivot].z) < 0 ? -w[k] : w[k];
+				r.w += sign * q.w; r.x += sign * q.x; r.y += sign * q.y; r.z += sign * q.z;
+				d.w += sign * dq[k].w; d.x += sign * dq[k].x; d.y += sign * dq[k].y; d.z += sign * dq[k].z;
+				for (int i = 0; i < 3; i++)
+				{
+					for (int j = 0; j < 3; j++)
+						A[i][j] += w[k] * mats[k].m[i][j];
+					B[i] += w[k] * mats[k].m[3][i];
+				}
+			}
+			float n = sqrtf(r.w * r.w + r.x * r.x + r.y * r.y + r.z * r.z);
+			if (n < 1e-6f)
+				continue;
+			r = { r.w / n, r.x / n, r.y / n, r.z / n };
+			d = { d.w / n, d.x / n, d.y / n, d.z / n };
+
+			float invA[3][3];
+			if (!invert3(A, invA))
+				continue;
+
+			// translation of the blended dual quaternion: 2 * d * conjugate(r)
+			Quat t = mul(d, Quat{ r.w, -r.x, -r.y, -r.z });
+			float target[3];
+			rotate(r, src, target);
+			target[0] += 2 * t.x; target[1] += 2 * t.y; target[2] += 2 * t.z;
+
+			float rel[3] = { target[0] - B[0], target[1] - B[1], target[2] - B[2] };
+			float* pos = reinterpret_cast<float*>(vtx);
+			for (int j = 0; j < 3; j++)
+				pos[j] = rel[0] * invA[0][j] + rel[1] * invA[1][j] + rel[2] * invA[2][j];
+
+			if (hasNormal)
+			{
+				const float* srcN = reinterpret_cast<const float*>(pristine + v * stride + normalOffset);
+				float nd[3];
+				rotate(r, srcN, nd);
+				// left unnormalised: the game's blend multiplies it by A, giving back the
+				// unit length dual quaternion normal whether or not the shader renormalises
+				float* dstN = reinterpret_cast<float*>(vtx + normalOffset);
+				for (int j = 0; j < 3; j++)
+					dstN[j] = nd[0] * invA[0][j] + nd[1] * invA[1][j] + nd[2] * invA[2][j];
+			}
+		}
+	}
+
+	static void write(IDirect3DVertexBuffer9* vb, BufferState& state, const std::vector<uint8_t>& data)
+	{
+		uint8_t* dst = nullptr;
+		if (FAILED(vb->Lock(0, UINT(data.size()), reinterpret_cast<void**>(&dst), 0)))
+			return;
+		memcpy(dst, data.data(), data.size());
+		vb->Unlock();
+		state.written = data;
+	}
+
+	static void restore(IDirect3DVertexBuffer9* vb, BufferState& state)
+	{
+		if (!state.pristine.empty() && state.written != state.pristine)
+			write(vb, state, state.pristine);
+		state.matrices.clear();
+	}
+
+	// mats empty: the part can't be rewritten this time and draws as the game would
+	static void rewrite_buffer(IDirect3DVertexBuffer9* vb, uint32_t size, uint32_t fvf, uint32_t stride,
+		const std::vector<D3DMATRIX>& mats)
+	{
+		int position = fvf & D3DFVF_POSITION_MASK;
+		if (position < D3DFVF_XYZB1 || position > D3DFVF_XYZB4 || (fvf & (D3DFVF_LASTBETA_UBYTE4 | D3DFVF_LASTBETA_D3DCOLOR)))
+			return;
+		int weightCount = (position - D3DFVF_XYZB1) / 2 + 1;
+
+		auto& state = buffers[vb];
+		uint64_t frame = *frameStartTime;
+		if (state.frame != frame)
+		{
+			state.sharedLastFrame = state.sharedThisFrame;
+			state.sharedThisFrame = false;
+			state.frame = frame;
+			state.owner = curRobMotion;
+
+			// A buffer that no longer holds what was written last has been reloaded
+			uint8_t* data = nullptr;
+			if (FAILED(vb->Lock(0, size, reinterpret_cast<void**>(&data), D3DLOCK_READONLY)))
+				return;
+			if (state.written.size() != size || memcmp(state.written.data(), data, size) != 0)
+			{
+				state.pristine.assign(data, data + size);
+				state.written = state.pristine;
+				state.matrices.clear();
+			}
+			vb->Unlock();
+		}
+		else if (state.owner != curRobMotion)
+			state.sharedThisFrame = true;
+
+		if (state.sharedThisFrame || state.sharedLastFrame || int(mats.size()) != weightCount + 1)
+		{
+			restore(vb, state);
+			return;
+		}
+
+		if (state.matrices.size() == mats.size() && memcmp(state.matrices.data(), mats.data(), mats.size() * sizeof(D3DMATRIX)) == 0)
+			return;
+		state.matrices = mats;
+
+		scratch = state.pristine;
+		skin_vertices(state.pristine.data(), scratch.data(), size / stride, stride, weightCount,
+			(fvf & D3DFVF_NORMAL) != 0, 12 + 4 * weightCount, mats);
+		write(vb, state, scratch);
+	}
+
+	static void process(uint32_t objectId)
+	{
+		auto* tbl = curCharaTbl;
+		int partCount = *reinterpret_cast<int16_t*>(tbl + 0x4);
+		int slotCount = *reinterpret_cast<int16_t*>(tbl + 0x6);
+		auto* parts = *reinterpret_cast<BlendPart**>(tbl + 0xC);
+		auto* slots = *reinterpret_cast<int16_t**>(tbl + 0x10);
+		auto* invBind = *reinterpret_cast<D3DMATRIX**>(tbl + 0x18);
+		if (!parts || !slots || !invBind)
+			return;
+
+		const BlendPart* part = nullptr;
+		for (int p = 0; p < partCount; p++)
+			if (parts[p].object_id == objectId)
+				part = &parts[p];
+		if (!part || part->bone_count < 1 || part->bone_count > 6)
+			return;
+
+		// Bone space matrices, without the base matrix disp_body multiplies on, so every
+		// pass (main view, reflections, shadow) blends the same rewritten vertices. Parts
+		// on the hair physics bones (0x8000) or on a scaled bone, which dual quaternions
+		// can't carry, are left as the game draws them.
+		static std::vector<D3DMATRIX> mats;
+		mats.clear();
+		for (int k = 0; k < part->bone_count; k++)
+		{
+			int bone = part->bones[k];
+			int slot = -1;
+			for (int s = 0; s < slotCount && bone >= 0; s++)
+				if (slots[s] == bone)
+					slot = s;
+			D3DMATRIX* world = bone >= 0 ? get_matrix(curRobMotion, bone) : nullptr;
+			if (slot < 0 || !world)
+			{
+				mats.clear();
+				break;
+			}
+			D3DMATRIX m = multiply(invBind[slot], *world);
+			bool unitScale = true;
+			for (int i = 0; i < 3; i++)
+				unitScale &= fabsf(m.m[i][0] * m.m[i][0] + m.m[i][1] * m.m[i][1] + m.m[i][2] * m.m[i][2] - 1.0f) < 0.02f;
+			if (!unitScale)
+			{
+				mats.clear();
+				break;
+			}
+			mats.push_back(m);
+		}
+
+		uint8_t* xmt = xmtsets + 0x48 * (objectId >> 16);
+		uint32_t objIndex = objectId & 0xFFFF;
+		if (objIndex >= *reinterpret_cast<uint32_t*>(xmt + 0xC))
+			return;
+		uint8_t* objTbl = **reinterpret_cast<uint8_t***>(xmt + 0x20);
+		if (!objTbl)
+			return;
+		uint8_t* obj = objTbl + objIndex * Object_Size;
+		auto** vbs = *reinterpret_cast<IDirect3DVertexBuffer9***>(obj + 0x8);
+		uint8_t* header = *reinterpret_cast<uint8_t**>(obj + 0x18);
+		uint8_t* formats = *reinterpret_cast<uint8_t**>(obj + 0x30);
+		if (!vbs || !header || !formats)
+			return;
+
+		int formatCount = *reinterpret_cast<int*>(header + 0x24);
+		int vbIndex = 0;
+		for (int f = 0; f < formatCount; f++)
+		{
+			uint8_t* fmt = formats + f * VtxFormat_Size;
+			int streams = *reinterpret_cast<int*>(fmt + 0x0);
+			uint32_t size = *reinterpret_cast<uint32_t*>(fmt + 0x1C);
+			uint32_t fvf = *reinterpret_cast<uint32_t*>(fmt + 0x20);
+			uint32_t stride = *reinterpret_cast<uint32_t*>(fmt + 0x24);
+			if (streams == 1 && vbs[vbIndex] && stride && size)
+				rewrite_buffer(vbs[vbIndex], size, fvf, stride, mats);
+			vbIndex += streams;
+		}
+	}
+
+	inline static SafetyHookInline DrawObjectVertexBlend_hook = {};
+	static void __cdecl DrawObjectVertexBlend_dest(uint32_t objectId, int a2, int a3, int a4, D3DMATRIX* matrices, uint32_t count)
+	{
+		if (curRobMotion && curCharaTbl && objectId != 0xFFFFFFFF)
+			process(objectId);
+		DrawObjectVertexBlend_hook.ccall(objectId, a2, a3, a4, matrices, count);
+	}
+
+	// Skinning alone can't keep the male mesh's shoulder round once the arm goes above
+	// horizontal: its upper arm is a rigid part, joined to the chest by a narrow band of
+	// blended vertices, and the top of the rigid part swings into that band. A real
+	// shoulder raises the collarbone with the arm, about a third of any lift above
+	// horizontal, and his mesh needs that. Each collarbone (kata_*_n_x) of a male rig
+	// is lifted by a third of its upper arm's elevation, measured from the pose drawn
+	// last frame. The arm's IK is solved after the collarbone, so the hand still reaches
+	// the motion's target.
+	static constexpr int MaleRigSet = 3;
+	static constexpr float GirdleShare = 1.0f / 3.0f;
+	static constexpr int Chain_Size = 0x350;
+	static constexpr int Chain_Name = 0x40;
+	static constexpr int Chain_Rotate = 0x2E8;
+
+	struct Lift
+	{
+		uint8_t* node;
+		const char* name;
+		float angle;
+		uint64_t frame;
+	};
+	inline static std::vector<Lift> lifts;
+	inline static uint64_t latestLiftFrame = 0;
+	inline static uint64_t previousLiftFrame = 0;
+
+	inline static uint8_t** bonedata = nullptr;     // Common\bone.bin, ST_BoneData array at its start
+	inline static D3DMATRIX** matrixStackTop = nullptr;
+
+	// Male rig bones by name, from its kdata: mune_jnt, then per side kata_*_n_x and ude_*_jnt
+	inline static int maleBones[5] = { -2 };
+	static const char* const MaleBoneNames[5];
+
+	static uint8_t* male_kdata()
+	{
+		uint8_t* base = *bonedata;
+		return base + *reinterpret_cast<uint32_t*>(base + MaleRigSet * 0x10 + 0x8);
+	}
+
+	static void measure_arm_lift(uint8_t* robMotion)
+	{
+		uint8_t* work = robMotion + 0x58;
+		if (*reinterpret_cast<uint8_t**>(work + 0x18) != male_kdata())
+			return;
+		uint8_t* chain = *reinterpret_cast<uint8_t**>(work + 0x1C);
+		if (!chain)
+			return;
+
+		if (maleBones[0] == -2)
+		{
+			uint8_t* base = *bonedata;
+			int count = *reinterpret_cast<uint16_t*>(base + MaleRigSet * 0x10 + 0x2);
+			for (int n = 0; n < 5; n++)
+			{
+				maleBones[n] = -1;
+				for (int b = 0; b < count; b++)
+					if (strcmp(reinterpret_cast<const char*>(base + *reinterpret_cast<uint32_t*>(male_kdata() + b * 0x38)), MaleBoneNames[n]) == 0)
+						maleBones[n] = b;
+			}
+		}
+		for (int b : maleBones)
+			if (b < 0)
+				return;
+
+		uint64_t frame = *frameStartTime;
+		if (frame != latestLiftFrame)
+		{
+			previousLiftFrame = latestLiftFrame;
+			latestLiftFrame = frame;
+		}
+
+		auto* chest = reinterpret_cast<D3DMATRIX*>(chain + maleBones[0] * Chain_Size);
+		for (int side = 0; side < 2; side++)
+		{
+			uint8_t* kata = chain + maleBones[1 + side * 2] * Chain_Size;
+			auto* arm = reinterpret_cast<D3DMATRIX*>(chain + maleBones[2 + side * 2] * Chain_Size);
+			// elevation: the upper arm's bone axis against the chest's up axis
+			float dot = 0, la = 0, lc = 0;
+			for (int i = 0; i < 3; i++)
+			{
+				dot += arm->m[0][i] * chest->m[0][i];
+				la += arm->m[0][i] * arm->m[0][i];
+				lc += chest->m[0][i] * chest->m[0][i];
+			}
+			float elevation = asinf(std::clamp(dot / sqrtf(la * lc), -1.0f, 1.0f));
+			// a positive Y rotation lifts the right collarbone and lowers the left
+			float angle = std::max(elevation, 0.0f) * GirdleShare * (side == 0 ? -1.0f : 1.0f);
+
+			auto it = std::find_if(lifts.begin(), lifts.end(), [kata](const Lift& l) { return l.node == kata; });
+			if (it == lifts.end())
+				it = lifts.insert(lifts.end(), Lift{ kata, MaleBoneNames[1 + side * 2], 0, 0 });
+			it->angle = angle;
+			it->frame = frame;
+		}
+	}
+
+	// sub_51A5F0 evaluates an FK node's channels and applies translate, rotate (x first,
+	// then y, then z) and scale to the matrix stack. Adding a to the y rotation is the
+	// same as putting Rx(x) * Ry(a) * Rx(-x) in front of what it applied.
+	inline static SafetyHookInline CalcFkNode_hook = {};
+	static void __cdecl CalcFkNode_dest(uint8_t* node, float time)
+	{
+		CalcFkNode_hook.ccall(node, time);
+		for (const Lift& l : lifts)
+		{
+			if (l.node != node || l.angle == 0 || (l.frame != latestLiftFrame && l.frame != previousLiftFrame))
+				continue;
+			// the work this entry was measured on may have been freed and its memory reused
+			auto* name = *reinterpret_cast<const char* const*>(node + Chain_Name);
+			if (!name || strcmp(name, l.name) != 0)
+				continue;
+
+			float x = reinterpret_cast<const float*>(node + Chain_Rotate)[0];
+			float cx = cosf(x), sx = sinf(x), ca = cosf(l.angle), sa = sinf(l.angle);
+			// row-vector Rx(x), Ry(a), Rx(-x)
+			const float rx[3][3] = { { 1, 0, 0 }, { 0, cx, sx }, { 0, -sx, cx } };
+			const float ry[3][3] = { { ca, 0, -sa }, { 0, 1, 0 }, { sa, 0, ca } };
+			const float rxi[3][3] = { { 1, 0, 0 }, { 0, cx, -sx }, { 0, sx, cx } };
+			float t[3][3] = {}, c[3][3] = {};
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 3; j++)
+					for (int k = 0; k < 3; k++)
+						t[i][j] += rx[i][k] * ry[k][j];
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 3; j++)
+					for (int k = 0; k < 3; k++)
+						c[i][j] += t[i][k] * rxi[k][j];
+
+			D3DMATRIX& top = **matrixStackTop;
+			float rows[3][4];
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 4; j++)
+					rows[i][j] = c[i][0] * top.m[0][j] + c[i][1] * top.m[1][j] + c[i][2] * top.m[2][j];
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 4; j++)
+					top.m[i][j] = rows[i][j];
+			break;
+		}
+	}
+
+	inline static SafetyHookInline disp_body_hook = {};
+	static void __cdecl disp_body_dest(uint8_t* robMotion, uint8_t* tbl, D3DMATRIX* overrides)
+	{
+		measure_arm_lift(robMotion);
+		curRobMotion = robMotion;
+		curCharaTbl = tbl;
+		disp_body_hook.ccall(robMotion, tbl, overrides);
+		curRobMotion = curCharaTbl = nullptr;
+	}
+
+	inline static SafetyHookInline disp_body_texchg_hook = {};
+	static void __cdecl disp_body_texchg_dest(uint8_t* robMotion, uint8_t* tbl, D3DMATRIX* overrides, void* textures, char flag)
+	{
+		measure_arm_lift(robMotion);
+		curRobMotion = robMotion;
+		curCharaTbl = tbl;
+		disp_body_texchg_hook.ccall(robMotion, tbl, overrides, textures, flag);
+		curRobMotion = curCharaTbl = nullptr;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "DualQuaternionSkinning";
+	}
+
+	bool validate() override
+	{
+		return Settings::DualQuaternionSkinning;
+	}
+
+	void declare_settings() override
+	{
+		Settings::DualQuaternionSkinning.needs_restart();
+	}
+
+	bool apply() override
+	{
+		RobMotion_get_matrix_Addr = reinterpret_cast<uintptr_t>(Module::exe_ptr(0xF1EC0));
+		xmtsets = Module::exe_ptr<uint8_t>(0x3C2800);
+		frameStartTime = Module::exe_ptr<uint64_t>(0x3D2690);
+		bonedata = Module::exe_ptr<uint8_t*>(0x44D974);
+		matrixStackTop = Module::exe_ptr<D3DMATRIX*>(0x49B564);
+
+		constexpr int CalcFkNode_Addr = 0x11A5F0;
+		CalcFkNode_hook = safetyhook::create_inline(Module::exe_ptr(CalcFkNode_Addr), CalcFkNode_dest);
+
+		constexpr int DrawObjectVertexBlend_Internal_Addr = 0x5580;
+		constexpr int disp_body_Addr = 0x113E90;
+		constexpr int disp_body_texchg_Addr = 0x114280;
+		DrawObjectVertexBlend_hook = safetyhook::create_inline(Module::exe_ptr(DrawObjectVertexBlend_Internal_Addr), DrawObjectVertexBlend_dest);
+		disp_body_hook = safetyhook::create_inline(Module::exe_ptr(disp_body_Addr), disp_body_dest);
+		disp_body_texchg_hook = safetyhook::create_inline(Module::exe_ptr(disp_body_texchg_Addr), disp_body_texchg_dest);
+
+		return DrawObjectVertexBlend_hook && disp_body_hook && disp_body_texchg_hook && CalcFkNode_hook;
+	}
+
+	static DualQuaternionSkinning instance;
+};
+const char* const DualQuaternionSkinning::MaleBoneNames[5] = { "mune_jnt", "kata_l_n_x", "ude_l_jnt", "kata_r_n_x", "ude_r_jnt" };
+DualQuaternionSkinning DualQuaternionSkinning::instance;

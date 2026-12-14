@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <Windows.h>
 #include <shellapi.h>
 #include "hook_mgr.hpp"
@@ -7,6 +8,7 @@
 #include <random>
 #include <cmath>
 #include <cstring>
+#include <algorithm>
 #include "upnp.hpp"
 #include <WinSock2.h>
 #include <fstream>
@@ -51,7 +53,7 @@ namespace Settings
 		"Forces the address other players are told to use, eg. 192.168.0.140. Leave empty to detect it." };
 #endif
 	Setting<bool> AllowMalePassengers{ "Misc", "AllowMalePassengers", false,
-		"Lets a guy ride along when a girl drives with AllowCharacterSelection. Guys use the girls' passenger animations." };
+		"Lets a guy ride along when a girl drives with AllowCharacterSelection. Guys borrow some of the girl passenger animations, with some swapped to be less gender-specific." };
 	Setting<bool> RandomHighwayAnimSets{ "Misc", "RandomHighwayAnimSets", false,
 		"Allows game to pick highway animations from other game modes at random, instead of just the one being played." };
 	Setting<bool> ProtectLoginData{ "Misc", "ProtectLoginData", true,
@@ -116,7 +118,7 @@ class ProtectLoginData : public Hook
 					throw std::runtime_error("CryptUnprotectData = false");
 				else
 				{
-					std::memcpy(outputData, outputBlob.pbData, min(int(outputBlob.cbData), dataLength));
+					std::memcpy(outputData, outputBlob.pbData, std::min(int(outputBlob.cbData), dataLength));
 					LocalFree(outputBlob.pbData);
 					return true;
 				}
@@ -683,6 +685,44 @@ class FixDriverMotionRetarget : public Hook
 			spdlog::info("FixDriverMotionRetarget: pinned {} leg bone references to the hips", pinned);
 	}
 
+	// CHR_DR_S00's hair tips on top of his head (objects 5, 6 and 9, three or four
+	// vertices each) each have one vertex weighted fully to the hips or the chest, so the
+	// tip stretches into a spike whenever the head turns or leans away from the body.
+	// Pointing every bone of those parts at the head keeps each tip on the head.
+	static constexpr int16_t BoneKaoJnt = 8;
+	static constexpr uint32_t SamHairTipObjects[] = { 5, 6, 9 };
+
+	static void pin_sam_hair_to_head(uint8_t* table)
+	{
+		int partCount = *reinterpret_cast<int16_t*>(table + 0x4);
+		auto* parts = *reinterpret_cast<uint8_t**>(table + 0xC);
+		if (!parts)
+			return;
+
+		int pinned = 0;
+		for (int p = 0; p < partCount; p++)
+		{
+			uint8_t* part = parts + p * 20;
+			// add_offset_chara_tbl has put the xmtset number in the high half
+			uint32_t object = *reinterpret_cast<uint32_t*>(part + 0x10) & 0xFFFF;
+			if (std::find(std::begin(SamHairTipObjects), std::end(SamHairTipObjects), object) == std::end(SamHairTipObjects))
+				continue;
+
+			int boneCount = *reinterpret_cast<int16_t*>(part + 0x2);
+			auto* bones = reinterpret_cast<int16_t*>(part + 0x4);
+			for (int b = 0; b < boneCount && b < 6; b++)
+			{
+				if (bones[b] != BoneKaoJnt)
+				{
+					bones[b] = BoneKaoJnt;
+					pinned++;
+				}
+			}
+		}
+		if (pinned)
+			spdlog::info("FixDriverMotionRetarget: pinned {} hair bone references to the head", pinned);
+	}
+
 	inline static uintptr_t* rd_chara_tbl = nullptr;
 	inline static SafetyHookInline MakeRobDataTable2_hook = {};
 	static void __stdcall MakeRobDataTable2_dest()
@@ -691,6 +731,8 @@ class FixDriverMotionRetarget : public Hook
 		for (int chrset : MaleDriverChrsets)
 			if (rd_chara_tbl[chrset])
 				pin_leg_parts_to_hips(reinterpret_cast<uint8_t*>(rd_chara_tbl[chrset]));
+		if (rd_chara_tbl[ChrSet::CHR_DR_S00])
+			pin_sam_hair_to_head(reinterpret_cast<uint8_t*>(rd_chara_tbl[ChrSet::CHR_DR_S00]));
 	}
 
 	// A motion's own bone set field is not reliable: the stage event motions are
@@ -755,13 +797,170 @@ class FixDriverMotionRetarget : public Hook
 	// Set by AM2M_InitMotionData for the UnfoldMdata call it makes
 	inline static int pendingMotionSet = -1;
 
+	// The set each motion work's current motion was built for, kept for the wrist fix
+	inline static std::unordered_map<const uint8_t*, int> workMotionSet;
+
 	inline static SafetyHookInline AM2M_InitMotionData_hook = {};
 	static int __cdecl AM2M_InitMotionData_dest(uint8_t* work, const uint8_t* mot, const uint8_t* base)
 	{
 		int skelSet = skeleton_set(work);
 		pendingMotionSet = skelSet >= 0 ? detect_motion_set(mot, base, skelSet) : -1;
+		workMotionSet[work] = pendingMotionSet;
 		int ret = AM2M_InitMotionData_hook.ccall<int>(work, mot, base);
 		pendingMotionSet = -1;
+		return ret;
+	}
+
+	// The girls' motions twist the hand about the forearm by 43 degrees typically and
+	// up to 87, where the male rig's own motions stay near 13 and 53. Both rigs are bound
+	// with a straight wrist, but his wrist skin can't take that much twist and wrings
+	// like a broken wrist. When the male rig plays a girls' motion, the hand's twist
+	// about the forearm is limited to 30 degrees. Its bend is left as animated: twisting
+	// only spins the wrist opening about the arm, but bending tilts it, and a hand bent
+	// away from the motion opens a gap between hand and forearm.
+	static constexpr int MaleRigSet = 3;
+	static constexpr int GirlRigSet = 2;
+	static constexpr float WristMaxTwist = 0.5236f;  // 30 degrees
+
+	struct Rot3 { float m[3][3]; };
+
+	static Rot3 rot_mul(const Rot3& a, const Rot3& b)
+	{
+		Rot3 r{};
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
+		return r;
+	}
+
+	static Rot3 rot_transpose(const Rot3& a)
+	{
+		Rot3 r{};
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				r.m[i][j] = a.m[j][i];
+		return r;
+	}
+
+	// Row-vector rotation about a unit axis, as D3DXMatrixRotationAxis builds it
+	static Rot3 rot_axis(const float k[3], float angle)
+	{
+		float c = cosf(angle), s = sinf(angle), t = 1 - c;
+		Rot3 r{};
+		r.m[0][0] = t * k[0] * k[0] + c;        r.m[0][1] = t * k[0] * k[1] + s * k[2]; r.m[0][2] = t * k[0] * k[2] - s * k[1];
+		r.m[1][0] = t * k[0] * k[1] - s * k[2]; r.m[1][1] = t * k[1] * k[1] + c;        r.m[1][2] = t * k[1] * k[2] + s * k[0];
+		r.m[2][0] = t * k[0] * k[2] + s * k[1]; r.m[2][1] = t * k[1] * k[2] - s * k[0]; r.m[2][2] = t * k[2] * k[2] + c;
+		return r;
+	}
+
+	// Splits a local rotation into a swing of the X (bone) axis and a twist about it,
+	// and limits the twist
+	static Rot3 limit_twist(const Rot3& r, float maxTwist)
+	{
+		const float* x = r.m[0];
+		float axis[3] = { 0, -x[2], x[1] };   // (1,0,0) x x
+		float s = sqrtf(axis[1] * axis[1] + axis[2] * axis[2]);
+		Rot3 sw{ { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+		if (s > 1e-6f)
+		{
+			axis[1] /= s; axis[2] /= s;
+			sw = rot_axis(axis, atan2f(s, x[0]));
+		}
+		Rot3 tw = rot_mul(r, rot_transpose(sw));
+		float twist = std::clamp(atan2f(tw.m[1][2], tw.m[1][1]), -maxTwist, maxTwist);
+		const float X[3] = { 1, 0, 0 };
+		return rot_mul(rot_axis(X, twist), sw);
+	}
+
+	static int find_bone(int set, const char* name)
+	{
+		for (int b = 0; b < (*bonedata)[set].bone_count; b++)
+			if (strcmp(bone_name(set, b), name) == 0)
+				return b;
+		return -1;
+	}
+
+	static void fix_wrists(uint8_t* work)
+	{
+		auto it = workMotionSet.find(work);
+		if (it == workMotionSet.end() || it->second != GirlRigSet || skeleton_set(work) != MaleRigSet)
+			return;
+
+		static int bones[2][2] = { { -2 } };   // per side: hand, its parent effector
+		if (bones[0][0] == -2)
+		{
+			const char* hand[2] = { "te_l", "te_r" };
+			const char* eff[2] = { "hiji_l_eff", "hiji_r_eff" };
+			for (int s = 0; s < 2; s++)
+			{
+				bones[s][0] = find_bone(MaleRigSet, hand[s]);
+				bones[s][1] = find_bone(MaleRigSet, eff[s]);
+			}
+		}
+
+		uint8_t* chain = *reinterpret_cast<uint8_t**>(work + 0x1C);
+		if (!chain)
+			return;
+		for (int s = 0; s < 2; s++)
+		{
+			if (bones[s][0] < 0 || bones[s][1] < 0)
+				continue;
+			auto* handMtx = reinterpret_cast<D3DMATRIX*>(chain + bones[s][0] * Chain_Size);
+			auto* effMtx = reinterpret_cast<D3DMATRIX*>(chain + bones[s][1] * Chain_Size);
+			Rot3 hand{}, eff{};
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 3; j++)
+				{
+					hand.m[i][j] = handMtx->m[i][j];
+					eff.m[i][j] = effMtx->m[i][j];
+				}
+			Rot3 local = limit_twist(rot_mul(hand, rot_transpose(eff)), WristMaxTwist);
+			Rot3 world = rot_mul(local, eff);
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 3; j++)
+					handMtx->m[i][j] = world.m[i][j];
+		}
+	}
+
+	// CHR_DR_S00 and CHR_DR_W00 skin nothing to the hand bones: the forearm ends in a
+	// hard edge and the hand is a separate model butted against it, so any wrist angle
+	// opens a see-through gap between the two. Their hands are drawn straight along the
+	// forearm, using the hand bone's parent (the forearm effector, one bone earlier on
+	// the male rig). The hand models are found by their xmtset: W00's and S00's.
+	static constexpr uint32_t StraightHandXmtsets[] = { 0x1EB, 0x1EC };
+
+	// ROBDISPWORK::DispHand(RobMotion*, hand bone, hand object) folds the hand bone's
+	// matrix into the matrix stack before queueing the draw, so the bone can be put back
+	// as soon as it returns
+	inline static SafetyHookInline DispHand_hook = {};
+	static void __fastcall DispHand_dest(void* dispWork, void* unused, uint8_t* robMotion, int bone, uint32_t objectId)
+	{
+		uint8_t* work = robMotion + 0x58;
+		uint8_t* chain = *reinterpret_cast<uint8_t**>(work + 0x1C);
+		int boneCount = *reinterpret_cast<int16_t*>(work + 0x10);
+		bool straighten = objectId != 0xFFFFFFFF && chain && bone > 0 && bone < boneCount &&
+			std::find(std::begin(StraightHandXmtsets), std::end(StraightHandXmtsets), objectId >> 16) != std::end(StraightHandXmtsets);
+		if (!straighten)
+		{
+			DispHand_hook.thiscall(dispWork, robMotion, bone, objectId);
+			return;
+		}
+
+		auto* hand = reinterpret_cast<D3DMATRIX*>(chain + bone * Chain_Size);
+		auto* forearm = reinterpret_cast<D3DMATRIX*>(chain + (bone - 1) * Chain_Size);
+		D3DMATRIX saved = *hand;
+		for (int i = 0; i < 3; i++)
+			for (int j = 0; j < 3; j++)
+				hand->m[i][j] = forearm->m[i][j];
+		DispHand_hook.thiscall(dispWork, robMotion, bone, objectId);
+		*hand = saved;
+	}
+
+	inline static SafetyHookInline RobMotion_Calc_hook = {};
+	static int __fastcall RobMotion_Calc_dest(uint8_t* thisptr, int unused)
+	{
+		int ret = RobMotion_Calc_hook.thiscall<int>(thisptr);
+		fix_wrists(thisptr + 0x58);
 		return ret;
 	}
 
@@ -854,12 +1053,192 @@ public:
 		constexpr int MakeRobDataTable2_Addr = 0x88B80;
 		MakeRobDataTable2_hook = safetyhook::create_inline(Module::exe_ptr(MakeRobDataTable2_Addr), MakeRobDataTable2_dest);
 
+		constexpr int RobMotion_Calc_Addr = 0xF2520;
+		RobMotion_Calc_hook = safetyhook::create_inline(Module::exe_ptr(RobMotion_Calc_Addr), RobMotion_Calc_dest);
+
+		constexpr int DispHand_Addr = 0x113E40;
+		DispHand_hook = safetyhook::create_inline(Module::exe_ptr(DispHand_Addr), DispHand_dest);
+
 		return UnfoldMdata_hook && AM2M_InitMotionData_hook;
 	}
 
 	static FixDriverMotionRetarget instance;
 };
 FixDriverMotionRetarget FixDriverMotionRetarget::instance;
+
+// A guy riding as passenger plays the girls' passenger motions. Many of those only suit
+// a girl: clasping her hands or gazing at the driver, makeup, hands at her mouth or
+// beside her head when scared, and hitting, choking or scolding the driver. When a
+// motion goes to a character on the male rig (bone set 3 of Common\bone.bin), those
+// motion ids are swapped for ones the passenger already has that suit a guy. Ids are
+// (motion file group << 16) | index in group, as listed in Common\motdata_table.bin.
+class MalePassengerMotions : public Hook
+{
+	struct Swap
+	{
+		int from;
+		int to;
+	};
+
+	static constexpr int SUWARI_LP = 0x6004B;      // sitting
+	static constexpr int HOOZUE_01 = 0x60055;      // leaning on the door, head on hand
+	static constexpr int YUBISASI_01 = 0x60047;    // pointing out of the window
+	static constexpr int NUKARERU_02 = 0x60025;    // shaking a fist out of the window
+	static constexpr int NUKARERU_03 = 0x60026;    // arms out, palms open: "what was that?"
+	static constexpr int BUTUKARU_03 = 0x60060;    // bracing a hand on the dash
+	static constexpr int DORIFUTO_03 = 0x60070;    // one arm waving overhead
+	static constexpr int DORIFUTO_LP = 0x60049;    // one arm waving overhead, loop
+	static constexpr int OCVT_11 = 0x22000E;       // waving out of the window
+	static constexpr int AA02 = 0x230004;          // hand to head, "ouch"
+
+	// The male driver's own goal celebration, a fist pumped up and forward. It plays on
+	// his own rig with no retargeting. The girls' fist pump raises the arm straight up
+	// over the head, a pose the male mesh dents at the shoulder in.
+	static constexpr int GOOL_01 = 0x60057;
+	static constexpr int GOOL_01_ST = 0x60042;
+	static constexpr int GOOL_01_LP = 0x6004F;
+	static constexpr int GOOL_01_EN = 0x6005D;
+
+	// Starting poses, set with RobMotion::SetMotion by RobHeroine_Init and looped until
+	// the race is under way. FA05 also plays as an idle action, which Swaps covers.
+	static constexpr Swap StartSwaps[] = {
+		{ 0x25000C, GOOL_01_LP },  // FA05, hands clasped gazing at the driver
+		{ 0x260012, GOOL_01_LP },  // FB61, ends with hands clasped at her chest (Heart Attack)
+	};
+
+	static constexpr Swap Swaps[] = {
+		// Idle actions and route fork reactions
+		{ 0x25000C, HOOZUE_01 },   // FA05, hands clasped gazing at the driver
+		{ 0x250004, YUBISASI_01 }, // FA02, hands clasped at chest
+		{ 0x260005, YUBISASI_01 }, // FB01, hands clasped at chest
+		{ 0x60037, OCVT_11 },      // KESHOU_01, makeup
+
+		// Racing reactions
+		{ 0x60024, NUKARERU_02 },  // NUKARERU_01, hands at her mouth when overtaken
+		{ 0x6006E, DORIFUTO_03 },  // DORIFUTO_02, hands beside her head when cornering
+		{ 0x6006B, DORIFUTO_03 },  // DORIFUTO_01, the same
+		{ 0x60071, DORIFUTO_LP },  // DORIFUTO_02_LP, the same, looped at the online goal
+		{ 0x60061, SUWARI_LP },    // DORIFUTO_02_ST
+		{ 0x60009, SUWARI_LP },    // DORIFUTO_02_EN
+		{ 0x60039, SUWARI_LP },    // DORIFUTO_ST
+		{ 0x60052, SUWARI_LP },    // DORIFUTO_EN
+		{ 0x230003, AA02 },        // AA01, hand on her heart after a bump
+		{ 0x240000, AA02 },        // AB01, leaning onto the driver after a bump
+		{ 0x230000, BUTUKARU_03 }, // AA03, hands beside her head after a crash
+
+		// Two fists up by the shoulders, clasped hands gazing at the driver at the Heart
+		// Attack goal, and the girls' own fist pump (time extends, Heart Attack goals)
+		// become his goal celebration
+		{ 0x250003, GOOL_01 },     // FA01
+		{ 0x25000B, GOOL_01_ST },
+		{ 0x250006, GOOL_01_LP },
+		{ 0x250005, GOOL_01_EN },
+		{ 0x260009, GOOL_01 },     // FB05
+		{ 0x260002, GOOL_01_ST },
+		{ 0x26000B, GOOL_01_LP },
+		{ 0x260000, GOOL_01_EN },
+		{ 0x26000D, GOOL_01 },     // FB08
+		{ 0x26000A, GOOL_01_ST },
+		{ 0x260013, GOOL_01_LP },
+		{ 0x260006, GOOL_01_EN },
+
+		// Hitting or scolding the driver. The _LP loops play at game over, on the online
+		// results screen and, for OCVT_05_LP, while a car state flag in unk_248 is set.
+		{ 0x6006C, NUKARERU_03 },  // SPIN_POKAPOKA_01, pummelling
+		{ 0x6002F, SUWARI_LP },
+		{ 0x60036, NUKARERU_03 },
+		{ 0x60045, SUWARI_LP },
+		{ 0x60022, NUKARERU_03 },  // SPIN_NAGURI_01, punching
+		{ 0x6000A, SUWARI_LP },
+		{ 0x6001A, NUKARERU_03 },
+		{ 0x60029, SUWARI_LP },
+		{ 0x6006D, NUKARERU_03 },  // SPIN_KUBISIME_01, choking
+		{ 0x60073, SUWARI_LP },
+		{ 0x60006, NUKARERU_03 },
+		{ 0x60019, SUWARI_LP },
+		{ 0x60034, NUKARERU_03 },  // SPIN_HATAKU_01, slapping
+		{ 0x60040, SUWARI_LP },
+		{ 0x6004E, NUKARERU_03 },
+		{ 0x6005B, SUWARI_LP },
+		{ 0x60048, AA02 },         // SPIN_YUBISASI_01, leaning over scolding
+		{ 0x60004, SUWARI_LP },
+		{ 0x60012, NUKARERU_03 },
+		{ 0x60020, SUWARI_LP },
+		{ 0x22000F, NUKARERU_03 }, // OCVT_05, flailing at the driver
+		{ 0x22000A, SUWARI_LP },
+		{ 0x220007, NUKARERU_03 },
+		{ 0x220006, SUWARI_LP },
+	};
+
+	static constexpr int MaleRigBoneSet = 3;
+	static constexpr int RobMotion_BoneData = 0x54;  // ST_BoneData* the character's skeleton was built from
+	static constexpr int BoneDataSize = 0x10;
+
+	inline static uint8_t** bonedata = nullptr;      // Common\bone.bin, ST_BoneData array at its start
+	inline static void** mot_data = nullptr;         // loaded motion file for each group, or null
+
+	template <size_t N>
+	static int swap_motion(uint8_t* robMotion, int id, const Swap (&swaps)[N])
+	{
+		auto* bone = *reinterpret_cast<uint8_t**>(robMotion + RobMotion_BoneData);
+		if (!bone || bone != *bonedata + MaleRigBoneSet * BoneDataSize)
+			return id;
+
+		// SetMotionConnect reads the group's motion file without checking it is loaded,
+		// so a swap into a group this mode hasn't loaded sits still instead
+		for (const Swap& swap : swaps)
+		{
+			if (swap.from != id)
+				continue;
+			if (mot_data[swap.to >> 16])
+				return swap.to;
+			return mot_data[SUWARI_LP >> 16] ? SUWARI_LP : id;
+		}
+		return id;
+	}
+
+	// SetMotionConnect calls SetMotion itself when it blends over less than one frame,
+	// by which point its own swap has already been made
+	inline static SafetyHookInline SetMotion_hook = {};
+	static int __fastcall SetMotion_dest(uint8_t* thisptr, int unused, int id)
+	{
+		id = swap_motion(thisptr, id, StartSwaps);
+		return SetMotion_hook.thiscall<int>(thisptr, swap_motion(thisptr, id, Swaps));
+	}
+
+	inline static SafetyHookInline SetMotionConnect_hook = {};
+	static int __fastcall SetMotionConnect_dest(uint8_t* thisptr, int unused, int id, float frame, float blendFrames)
+	{
+		return SetMotionConnect_hook.thiscall<int>(thisptr, swap_motion(thisptr, id, Swaps), frame, blendFrames);
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "MalePassengerMotions";
+	}
+
+	bool validate() override
+	{
+		return Settings::AllowCharacterSelection && Settings::AllowMalePassengers;
+	}
+
+	bool apply() override
+	{
+		bonedata = Module::exe_ptr<uint8_t*>(0x44D974);
+		mot_data = Module::exe_ptr<void*>(0x44DD68);
+
+		constexpr int RobMotion_SetMotion_Addr = 0xF2280;
+		constexpr int RobMotion_SetMotionConnect_Addr = 0xF2320;
+		SetMotion_hook = safetyhook::create_inline(Module::exe_ptr(RobMotion_SetMotion_Addr), SetMotion_dest);
+		SetMotionConnect_hook = safetyhook::create_inline(Module::exe_ptr(RobMotion_SetMotionConnect_Addr), SetMotionConnect_dest);
+
+		return SetMotion_hook && SetMotionConnect_hook;
+	}
+
+	static MalePassengerMotions instance;
+};
+MalePassengerMotions MalePassengerMotions::instance;
 
 // Network debugging: running several copies on one PC and tracing join traffic
 #ifdef _DEBUG
