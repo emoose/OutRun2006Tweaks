@@ -601,41 +601,36 @@ static void render_first_run_intro()
 	// 0 wraps at the window's right edge.
 	ImGui::PushTextWrapPos(0.0f);
 
-	ImGui::SeparatorText("Welcome to the OutRun2006Tweaks overlay!");
+	ImGui::SeparatorText("Welcome to OutRun2006Tweaks!");
+	ImGui::TextUnformatted("Here are some important settings to configure for your first launch, these can all be changed later in the overlay.");
 	ImGui::Spacing();
 
-	ImGui::TextUnformatted("Here you can configure Tweaks, setup a custom course, and adjust the overlay theme.");
-	ImGui::Spacing();
+	// Saved the same way the settings window does: handlers run as soon as the
+	// value changes, the user INI is written once nothing is being dragged.
+	static bool settingsDirty = false;
+	const float controlWidth = ImGui::GetFontSize() * 16.0f;
 
-	ImGui::TextUnformatted("If it's your first time playing OutRun 2006 with Tweaks, a few things worth knowing:");
-	ImGui::Spacing();
-
-	ImGui::Bullet();
-	ImGui::TextUnformatted("Letterboxing is enabled in menus by default, but racing is full widescreen. (can be changed to 4:3 in Tweaks settings)");
-
-	ImGui::Bullet();
-	ImGui::TextUnformatted("Controller vibration is supported, but disabled by default as some Bluetooth controllers can have framerate issues. (configure it in Settings > Controls)");
-
-	ImGui::Bullet();
-	ImGui::TextUnformatted("Online play and leaderboards are back! Create an account from the game's menus to "
-		"race online, download ghosts to run against, and post times.");
-	Overlay::draw_link_centred("Click to view leaderboards website", LeaderboardsUrl);
-
-	ImGui::Bullet();
-	ImGui::TextUnformatted("The game's default UI textures were made for 2006 machines and are very low resolution. "
-		"HD replacements can be downloaded from the C2C GameBanana page:");
-
-	Overlay::draw_link_centred(SpritesUrl, SpritesUrl);
-
-	ImGui::Spacing();
+	const auto combo = [controlWidth](const char* label, Settings::Setting<int>& setting, const char* why)
 	{
-		const char* text = "If this font size isn't suitable, you can adjust it here (or in the Overlay section):";
-		const float avail = ImGui::GetContentRegionAvail().x;
-		const float width = ImGui::CalcTextSize(text).x;
-		if (width < avail)
-			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - width) * 0.5f);
-		ImGui::TextUnformatted(text);
-	}
+		const auto& names = setting.value_names();
+		ImGui::SetNextItemWidth(controlWidth);
+		if (ImGui::Combo(label, setting.ptr(), names.data(), int(names.size())))
+		{
+			setting.notify();
+			settingsDirty = true;
+		}
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("%s", why);
+
+		if (setting.restart_required())
+		{
+			ImGui::SameLine();
+			ImGui::TextDisabled("(restart)");
+		}
+	};
+
+	combo("Menu letterboxing", Settings::UILetterboxing, "The games menus are authored for 4:3, but racing is always full widescreen.");
+	combo("Vibration", Settings::VibrationMode, "Off by default: some Bluetooth controllers may lose framerate with it turned on.");
 
 	bool changed = false;
 	static bool fontScaleHeld = false;
@@ -643,14 +638,8 @@ static void render_first_run_intro()
 	if (!fontScaleHeld)
 		fontScale = Overlay::GlobalFontScale;
 
-	// Centres the slider together with its label, which ImGui draws to its right.
-	const float sliderWidth = ImGui::GetFontSize() * 14.0f;
-	const float sliderTotal = sliderWidth + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize("Font Scale").x;
-	const float sliderAvail = ImGui::GetContentRegionAvail().x;
-	if (sliderTotal < sliderAvail)
-		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (sliderAvail - sliderTotal) * 0.5f);
-	ImGui::SetNextItemWidth(sliderWidth);
-	if (ImGui::SliderFloat("Font Scale", &fontScale, 0.5f, 3.5f))
+	ImGui::SetNextItemWidth(controlWidth);
+	if (ImGui::SliderFloat("Font size", &fontScale, 0.5f, 3.5f))
 		fontScaleHeld = true;
 	if (fontScaleHeld && ImGui::IsMouseReleased(ImGuiMouseButton_Left))
 	{
@@ -667,6 +656,30 @@ static void render_first_run_intro()
 		Overlay::settings_write();
 	}
 
+	if (settingsDirty && !ImGui::IsAnyItemActive())
+	{
+		Settings::write(Module::UserIniPath);
+		settingsDirty = false;
+	}
+
+	ImGui::Spacing();
+	ImGui::TextUnformatted("Tweaks has also restored the games online modes! Access them through the game's menus.");
+	ImGui::Spacing();
+	ImGui::TextUnformatted("Useful websites (opens in new window):");
+
+	const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+	if (ImGui::Button("Leaderboards", ImVec2(half, 0)))
+		ShellExecuteA(nullptr, "open", LeaderboardsUrl, nullptr, nullptr, SW_SHOWNORMAL);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("%s", LeaderboardsUrl);
+
+	ImGui::SameLine();
+	if (ImGui::Button("UI texture replacements", ImVec2(half, 0)))
+		ShellExecuteA(nullptr, "open", SpritesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("%s", SpritesUrl);
+
+	ImGui::Spacing();
 	ImGui::TextUnformatted("Have fun, and enjoy the Beautiful Journey!");
 	ImGui::TextDisabled("- emoose");
 

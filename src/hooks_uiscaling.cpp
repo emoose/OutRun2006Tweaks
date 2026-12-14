@@ -11,7 +11,7 @@ namespace Settings
 	Setting<int> UILetterboxing{ "Graphics", "UILetterboxing", 1,
 		"Adds 4:3 letterboxing to game menus, to address graphical issues outside of the menus 4:3 display. "
 		"Only used when UIScalingMode isn't set to Vanilla.",
-		{ "Disable all letterboxing", "Letterbox menus only, disabled when in-game",
+		{ "Disable all letterboxing", "Letterbox menus only, disabled in-game",
 		  "Always letterbox (only use with Centered 4:3 UI)" } };
 }
 
