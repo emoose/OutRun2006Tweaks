@@ -29,7 +29,10 @@ enum class ScalingMode
 class UIScaling : public Hook
 {
 	const static int D3DXMatrixTransformation2D_Addr = 0x39400;
+	// The original builds four vertices and calls DrawPrimitiveUP between these,
+	// with the stack balanced at both ends
 	const static int draw_sprite_custom_matrix_mid_Addr = 0x2A556;
+	const static int draw_sprite_custom_matrix_end_Addr = 0x2A7E9;
 	const static int Calc3D2D_Addr = 0x49940;
 
 	const static int NaviPub_Disp_SpriteScaleEnable_Addr = 0xBEB31;
@@ -85,10 +88,15 @@ class UIScaling : public Hook
 		return D3DXMatrixTransformation2D.stdcall<int>(pOut, pScalingCenter, pScalingRotation, pScaling, pRotationCenter, Rotation, pTranslation);
 	}
 
+	// Replaces the game's own sprite vertex setup in modes 1 and 2, then skips
+	// past it. Vanilla leaves the original to run, so the mode can be changed
+	// either way while the game runs.
 	static inline SafetyHookMid draw_sprite_custom_matrix_hk = {};
 	static void __cdecl draw_sprite_custom_matrix_mid(safetyhook::Context& ctx)
 	{
 		ScalingMode mode = ScalingMode(Settings::UIScalingMode.get());
+		if (mode != ScalingMode::KeepCentered && mode != ScalingMode::OnlineArcade)
+			return;
 
 		float* g_spriteVertexStream = Module::exe_ptr<float>(0x58B868);
 		SPRARGS2* a1 = (SPRARGS2*)ctx.ebx;
@@ -108,11 +116,8 @@ class UIScaling : public Hook
 		D3DXVECTOR4 topRight{ 0 };
 		D3DXVECTOR4 bottomRight{ 0 };
 
-		float scaleY = Game::screen_scale->y;
-
 		// Multiply by the smallest scale factor
-		if (mode == ScalingMode::KeepCentered || mode == ScalingMode::OnlineArcade)
-			scaleY = min(Game::screen_scale->x, Game::screen_scale->y);
+		const float scaleY = min(Game::screen_scale->x, Game::screen_scale->y);
 
 		// TopLeft
 		vec.x = a1->TopLeft_54.x;
@@ -170,22 +175,12 @@ class UIScaling : public Hook
 		g_spriteVertexStream[0x1A] = -v21 + a1->bottom_8C;
 		g_spriteVertexStream[0x1B] = v22 + a1->right_90;
 
-		if (mode == ScalingMode::KeepCentered || mode == ScalingMode::OnlineArcade)
-		{
-			float add = (Game::screen_resolution->x - (Game::original_resolution.x * scaleY)) / 2;
+		const float add = (Game::screen_resolution->x - (Game::original_resolution.x * scaleY)) / 2;
 
-			g_spriteVertexStream[0] = (scaleY * topLeft.x) + add;
-			g_spriteVertexStream[7] = (scaleY * bottomLeft.x) + add;
-			g_spriteVertexStream[0xE] = (scaleY * topRight.x) + add;
-			g_spriteVertexStream[0x15] = (scaleY * bottomRight.x) + add;
-		}
-		else // if (mode == Mode::Vanilla)
-		{
-			g_spriteVertexStream[0] = (Game::screen_scale->y * topLeft.x);
-			g_spriteVertexStream[7] = (Game::screen_scale->y * bottomLeft.x);
-			g_spriteVertexStream[0xE] = (Game::screen_scale->y * topRight.x);
-			g_spriteVertexStream[0x15] = (Game::screen_scale->y * bottomRight.x);
-		}
+		g_spriteVertexStream[0] = (scaleY * topLeft.x) + add;
+		g_spriteVertexStream[7] = (scaleY * bottomLeft.x) + add;
+		g_spriteVertexStream[0xE] = (scaleY * topRight.x) + add;
+		g_spriteVertexStream[0x15] = (scaleY * bottomRight.x) + add;
 
 		// Game seems to add these, half-pixel offset?
 		g_spriteVertexStream[0] += 0.5f;
@@ -194,6 +189,8 @@ class UIScaling : public Hook
 		g_spriteVertexStream[0x15] += 0.5f;
 
 		Game::D3DDevice()->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2u, g_spriteVertexStream, 0x1Cu);
+
+		ctx.eip = uintptr_t(Module::exe_ptr(draw_sprite_custom_matrix_end_Addr));
 	}
 
 	// Adjust positions of sprites in 3d space (eg 1st/2nd/etc markers)
@@ -220,6 +217,14 @@ class UIScaling : public Hook
 	{
 		const float x = *reinterpret_cast<const float*>(ctx.esp + RankMarker_StackX);
 		const float y = *reinterpret_cast<const float*>(ctx.esp + RankMarker_StackY);
+
+		// Vanilla draws the markers where the game puts them
+		if (ScalingMode(Settings::UIScalingMode.get()) == ScalingMode::Vanilla)
+		{
+			RankMarkerFracX = 0.0f;
+			RankMarkerFracY = 0.0f;
+			return;
+		}
 
 		// esi and ebp hold the rounded position. Keeping the difference instead
 		// of the exact position lets every draw apply it, whatever offset from
@@ -511,8 +516,13 @@ class UIScaling : public Hook
 
 	static inline SafetyHookMid ctrl_icon_work_AdjustPosition2_hk{};
 	static inline SafetyHookMid set_icon_work_AdjustPosition_hk{};
+	// Sits just after the game pushes 176.0 as the icon's x, and swaps the
+	// adjusted xmm0 in for it, so only in the mode that adjusts it
 	static void ctrl_icon_work_AdjustPosition2(safetyhook::Context& ctx)
 	{
+		if (ScalingMode(Settings::UIScalingMode.get()) != ScalingMode::OnlineArcade)
+			return;
+
 		AddSpriteSpacing(&ctx.xmm0.f32[0], false);
 
 		*(float*)(ctx.esp) = ctx.xmm0.f32[0];
@@ -576,22 +586,11 @@ public:
 
 	bool validate() override
 	{
-		return Settings::UIScalingMode > 0;
-	}
-
-	void declare_settings() override
-	{
-		Settings::UIScalingMode.needs_restart([] {
-			// apply() nops 0x293 bytes of the original sprite path, so mode 0 can't
-			// be returned to. 1 and 2 only change what the hooks read.
-			return (Settings::UIScalingMode.startup_value() == 0) != (Settings::UIScalingMode.get() == 0);
-		});
+		return true;
 	}
 
 	bool apply() override
 	{
-		Memory::VP::Nop(Module::exe_ptr(draw_sprite_custom_matrix_mid_Addr), 0x293);
-
 		draw_sprite_custom_matrix_hk = safetyhook::create_mid(Module::exe_ptr(draw_sprite_custom_matrix_mid_Addr), draw_sprite_custom_matrix_mid);
 
 		// D3DXMatrixTransformation2D hook allows us to change draw_sprite_custom

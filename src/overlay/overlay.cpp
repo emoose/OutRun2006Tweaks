@@ -629,7 +629,7 @@ static void render_first_run_intro()
 		}
 	};
 
-	combo("Menu letterboxing", Settings::UILetterboxing, "The games menus are authored for 4:3, but racing is always full widescreen.");
+	combo("UI/HUD scaling", Settings::UIScalingMode, "Games menus will be letterboxed 4:3, but racing is always full widescreen.");
 	combo("Vibration", Settings::VibrationMode, "Off by default: some Bluetooth controllers may lose framerate with it turned on.");
 
 	bool changed = false;
