@@ -608,7 +608,7 @@ static void render_first_run_intro()
 	// Saved the same way the settings window does: handlers run as soon as the
 	// value changes, the user INI is written once nothing is being dragged.
 	static bool settingsDirty = false;
-	const float controlWidth = ImGui::GetFontSize() * 16.0f;
+	const float controlWidth = ImGui::GetFontSize() * 14.0f;
 
 	const auto combo = [controlWidth](const char* label, Settings::Setting<int>& setting, const char* why)
 	{
