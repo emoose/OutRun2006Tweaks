@@ -32,7 +32,7 @@ namespace Settings
 
 	Setting<bool> UseHiDefCharacters{ "Graphics", "UseHiDefCharacters", true,
 		"Forces hi-def versions of Alberto/Jennifer/Clarissa during gameplay." };
-	Setting<bool> DualQuaternionSkinning{ "Graphics", "DualQuaternionSkinning", false,
+	Setting<bool> DualQuaternionSkinning{ "Graphics", "DualQuaternionSkinning", true,
 		"Stops characters' shoulders and joints caving in when they raise or bend their arms, and lifts the guys' shoulders with a raised arm." };
 
 	Setting<int> AnisotropicFiltering{ "Graphics", "AnisotropicFiltering", 16,
@@ -2965,7 +2965,7 @@ public:
 
 	bool validate() override
 	{
-		return Settings::DualQuaternionSkinning;
+		return Settings::DualQuaternionSkinning && Settings::AllowMalePassengers;
 	}
 
 	void declare_settings() override
