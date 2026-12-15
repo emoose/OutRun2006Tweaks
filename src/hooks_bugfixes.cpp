@@ -1,7 +1,4 @@
 #include <Windows.h>
-#include <shellapi.h>
-#include <atomic>
-#include <intrin.h>
 #include <algorithm>
 #include <cmath>
 #include <span>

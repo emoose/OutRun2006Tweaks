@@ -1,7 +1,6 @@
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
-#include "overlay/overlay.hpp"
 #include "interpolation.hpp"
 
 #include <vector>

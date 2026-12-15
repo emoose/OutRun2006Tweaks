@@ -11,10 +11,7 @@ typedef struct timecaps_tag {
 } TIMECAPS;
 
 #include <d3d9.h>
-#include <vector>
 #include <algorithm>
-#include <cstring>
-#include <cmath>
 
 namespace Settings
 {

@@ -1,5 +1,4 @@
 #include <Windows.h>
-#include <shellapi.h>
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"

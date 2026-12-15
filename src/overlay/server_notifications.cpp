@@ -1,9 +1,7 @@
 #include <Windows.h>
-#include <shellapi.h>
-#include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
-#include <imgui.h>
+#include <cstring>
 #include <mutex>
 #include <json/json.h>
 #include <set>

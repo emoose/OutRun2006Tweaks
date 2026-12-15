@@ -3,7 +3,6 @@
 #include <json/json.h>
 #include <algorithm>
 #include <string>
-#include <iostream>
 #include "plugin.hpp"
 #include <spdlog/spdlog.h>
 #include "notifications.hpp"

@@ -6,7 +6,6 @@
 #include <d3d9.h>
 #include <ddraw.h>
 #include <unordered_set>
-#include <array>
 #include <algorithm>
 
 namespace Settings

@@ -6,8 +6,6 @@
 #include <format>
 #include <string>
 
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
 #include <imgui.h>
 #include "resource.h"
 #include "overlay.hpp"

@@ -2,7 +2,6 @@
 #include "plugin.hpp"
 #include "game_addrs.hpp"
 #include "input_manager.hpp"
-#include <mmiscapi.h>
 #include <fstream>
 #include <algorithm>
 #include <random>

@@ -1,5 +1,4 @@
 #include <Windows.h>
-#include <shellapi.h>
 #include <winioctl.h>
 #include <hidsdi.h>
 

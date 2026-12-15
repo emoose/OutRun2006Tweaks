@@ -1,6 +1,5 @@
 #include <Windows.h>
 #include <filesystem>
-#include <ini.h>
 #include <exception.hpp>
 #include <miniz.h>
 

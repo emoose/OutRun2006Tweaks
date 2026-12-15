@@ -1,10 +1,8 @@
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
-#include "game_addrs.hpp"
 #include <mmiscapi.h>
 #include <mmreg.h>
 #include <algorithm>
-#include <fstream>
 #include <FLAC/stream_decoder.h>
 
 namespace Settings
