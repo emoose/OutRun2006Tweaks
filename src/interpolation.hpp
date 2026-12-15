@@ -37,20 +37,10 @@ namespace Interp
 		bool doCars = true;
 		bool doCamera = true;
 		bool doParticles = true;
+		bool doTireMarks = true;
 		bool doConnections = true;
 		bool doHearts = true;
 		bool doStageScale = true;
-
-		// What to shift particles back along. The car's display lag is correct
-		// for particles emitted during the tick, which are the ones at the tyre
-		// where an artifact shows. Off falls back to each particle's own
-		// velocity, which suits only particles that already existed and lands
-		// about four times short for fresh ones.
-		bool particleUseDispLag = true;
-
-		// Scales that shift. 1.0 is the correct amount; needing anything else
-		// means the basis is wrong rather than the amount.
-		float particleOffsetScale = 1.0f;
 
 #ifdef _DEBUG
 		// Refreshed every rendered frame, for the overlay readout.
@@ -58,8 +48,9 @@ namespace Interp
 		float effectiveAlpha = 0.0f;    // what the interpolators actually used
 		int carsReplayed = 0;
 		int particleSourcesSeen = 0;
-		int particlesMoved = 0;
-		float particleLastShift = 0.0f;
+		int particlesLerped = 0;        // drawn between their positions either side of the tick
+		int particlesNewborn = 0;       // born in the last tick, moved back with their car
+		int tireMarkQuads = 0;          // laid in the last tick
 		float carDispLag = 0.0f;        // how far behind its tick position the car is drawn
 #endif
 	};

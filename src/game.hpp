@@ -1387,7 +1387,8 @@ typedef struct TNLPartSource
 	int32_t  flags;                 // 0x00 - source is live while negative
 	int32_t  particleCount;         // 0x04
 	uint8_t* particles;             // 0x08 - base of the particle buffer
-	uint8_t  gap0C[0x5C];
+	void*    bornFunc;              // 0x0C - init callback nlParticleBorn hands each new particle to
+	uint8_t  gap10[0x58];
 	int32_t  particleStride;        // 0x68 - bytes per particle
 	// Rewritten by pcds_funconly_mf each tick, bumped by nlParticleBorn per spawn.
 	int32_t  liveCount;             // 0x6C
@@ -1402,6 +1403,31 @@ static_assert(sizeof(NLPartSource) == 0x84);
 
 // ParticleEfc_Ctrl walks this many sources.
 static constexpr int NLPartSourceCount = 11;
+
+// Tyre mark vertex, drawn by tire_mark_disp as XYZ | DIFFUSE | TEX1.
+typedef struct TTireMarkVertex
+{
+	D3DVECTOR pos;
+	uint32_t color;
+	float u, v;
+} TireMarkVertex;
+static_assert(sizeof(TireMarkVertex) == 0x18);
+
+// One of the tyre mark ring buffers. tire_mark_set_quere writes a quad of six
+// vertices at writeIndex and advances it, wrapping at quadCount, and
+// tire_mark_disp draws all quadCount quads every frame.
+typedef struct TTireMarkQueue
+{
+	int32_t writeIndex;             // 0x00
+	uint32_t unk04;
+	int32_t quadCount;              // 0x08
+	TireMarkVertex* quads;          // 0x0C - quadCount * TireMarkQuadVerts vertices
+	void* texture;                  // 0x10
+} TireMarkQueue;
+static_assert(sizeof(TireMarkQueue) == 0x14);
+
+static constexpr int TireMarkQueueCount = 3;
+static constexpr int TireMarkQuadVerts = 6;
 
 // HAM "catch the hearts" table entry. AttachHeart bakes world[] from the owner
 // car's matrix_B0 each tick; HeartDisp_car_heart draws from world[] and

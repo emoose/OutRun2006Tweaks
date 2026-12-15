@@ -556,54 +556,152 @@ static void RebakeHeartWorld()
 	}
 }
 
+// --- Car display lag ---
+//
+// CalcDispMatrix draws a car at lerp(disp_prev_pos_16C, position_14, alpha),
+// so effects spawned from its tick position have to come back by the rest of
+// that span to line up with it.
+static constexpr int CarEventFirst = 8;  // the player; the other cars follow
+static constexpr int CarEventCount = 24; // OcTireSmokeReq walks events 9..31
+
+static D3DVECTOR CarDrawLag(int eventId, float alpha)
+{
+	if (!Debug.doCars || eventId < CarEventFirst || eventId >= CarEventFirst + CarEventCount)
+		return {};
+	if ((Game::g_EventIsOpenFlag[eventId] & 3) != 2)
+		return {};
+
+	const EVWORK_CAR* car = Game::event(eventId)->data<EVWORK_CAR>();
+	if (!car)
+		return {};
+
+	const float back = 1.0f - alpha;
+	return D3DVECTOR{
+		(car->position_14.x - car->disp_prev_pos_16C.x) * back,
+		(car->position_14.y - car->disp_prev_pos_16C.y) * back,
+		(car->position_14.z - car->disp_prev_pos_16C.z) * back };
+}
+
 // --- Particles ---
 //
-// Every particle controller advances its particles with the same Euler step
-// once per tick, from pcds_funconly_mf under ParticleEfc_Ctrl:
+// Every particle controller moves its particles once per tick, from
+// pcds_funconly_mf under ParticleEfc_Ctrl, and particle_draw_quad reads the
+// position and nothing else, so between ticks a particle holds still while the
+// rest of the world glides.
 //
-//   pos.x += vel.x;  pos.y += vel.y;  pos.z += vel.z;
+// A particle that was alive before the last tick is drawn between its
+// positions either side of it. That step is more than pos += vel: tyre smoke
+// loses 4% of its velocity per tick and is pushed back out of the ground, so
+// the recorded pair is the only reliable source.
 //
-// particle_draw_quad reads pos and nothing else, so between ticks a particle
-// holds one position while the rest of the world glides.
-//
-// AfterTicks renders at tick(N-1) + alpha, since everything else lerps
-// prev -> current, but the particle set is whatever the tick left behind, at
-// tick N. Particles lead the rendered world by (1 - alpha) ticks, which at
-// speed is metres: the spray comes from the middle of the car rather than the
-// tyres, and overlapping the bodywork makes it read as far more opaque than it
-// is. Shifting each particle back along the span CalcDispMatrix draws the car
-// along lines the two up again.
-//
-// Two cases that leaves alone:
-//  - A particle born during tick N did not exist at tick(N-1) + alpha, so no
-//    shift is right for it. It should not be on screen yet.
-//  - particle_draw_quad draws the whole pool rather than the live count, so
-//    dead slots still render stale vertices.
+// A particle born during the last tick has no earlier position. Its spawn
+// point comes from the tick position of the car that emitted it, so it is
+// moved back by that car's display lag to keep its distance from the drawn
+// tyre. Tyre smoke from every car shares one source, so each birth is tagged
+// with the car that requested it.
 //
 // Unwound before the next tick: the controllers read pos back for their
-// ground-plane test and their distance cull, and efptl_ctrl_water kills any
-// particle that ends up on the wrong side of that plane.
+// ground-plane test and their distance cull.
 
 // particle_draw_quad clamps its own walk to this, so no source can exceed it.
 static constexpr int NLPartMaxParticles = 512;
 
-// How far behind its tick position the car is drawn, which is the offset the
-// spray has to come back by. CalcDispMatrix places the car at
-//
-//     mxSubdivideVector(&out, &position_14, alpha, &disp_prev_pos_16C, 1 - alpha)
-//
-// so the gap is (1 - alpha) * (position_14 - disp_prev_pos_16C). Taking the
-// pair the display itself uses matters: disp_prev_pos_16C does not span exactly
-// one tick, so differencing position_14 across a tick lands short, and a
-// particle's own vel lands shorter still since it carries only water_follow
-// (0.75) of spd_mb_20.
-static D3DVECTOR CarDispLag{};
+struct ParticleSlot
+{
+	D3DVECTOR prevPos;      // before the last tick
+	D3DVECTOR realPos;      // tick position, held while the drawn one is live
+	uint32_t bornTick;      // InterpTickCounter of the tick that spawned it
+	uint8_t owner;          // event of the car it was emitted for
+	bool prevLive;
+	bool overridden;
+};
+static ParticleSlot ParticleSlots[NLPartSourceCount][NLPartMaxParticles]{};
 
-// The tick position per slot, held while the shifted one is live. Fixed size so
-// nothing allocates mid-frame.
-static D3DVECTOR ParticleRealPos[NLPartSourceCount][NLPartMaxParticles]{};
-static bool ParticleEntryOverridden[NLPartSourceCount][NLPartMaxParticles]{};
+// Buffer each source had when prevPos was taken. A source set up again since
+// then holds unrelated particles in the same slots.
+static uint8_t* ParticlePrevBuffer[NLPartSourceCount]{};
 static bool ParticlesOverridden = false;
+
+// Event of the car whose tyre smoke OcTireSmokeReq_Sub is requesting.
+static uint8_t SmokeOwner = CarEventFirst;
+
+static int ParticleSlotCount(const NLPartSource& src)
+{
+	if (!src.particles || src.particleStride <= 0)
+		return 0;
+	return std::clamp(src.particleCount, 0, NLPartMaxParticles);
+}
+
+static NLPartParticle* ParticleAt(const NLPartSource& src, int i)
+{
+	return reinterpret_cast<NLPartParticle*>(src.particles + size_t(src.particleStride) * size_t(i));
+}
+
+// nlParticleGetWork treats a null controller as a free slot and the draw tests
+// the flags sign, so a particle has to pass both to be on screen.
+static bool ParticleLive(const NLPartParticle* particle)
+{
+	return particle->ctrlFunc && particle->flags < 0;
+}
+
+static SafetyHookMid OcTireSmoke_hook = {};
+static void OcTireSmoke_dest(SafetyHookContext& ctx)
+{
+	constexpr uintptr_t TireInfoPerCar = 0x5C * 4;
+
+	const uintptr_t offset = ctx.eax - reinterpret_cast<uintptr_t>(Game::car_tire_info);
+	SmokeOwner = uint8_t(CarEventFirst + std::min<uintptr_t>(offset / TireInfoPerCar, CarEventCount - 1));
+}
+
+static SafetyHookMid ParticleBorn_hook = {};
+static void ParticleBorn_dest(SafetyHookContext& ctx)
+{
+	auto* particle = reinterpret_cast<uint8_t*>(ctx.edi);
+	NLPartSource* src = *Game::g_p_partsrc;
+	if (!particle || !src)
+		return;
+
+	const ptrdiff_t s = src - Game::nl_part_src;
+	if (s < 0 || s >= NLPartSourceCount)
+		return;
+
+	const int count = ParticleSlotCount(*src);
+	if (count == 0)
+		return;
+
+	const ptrdiff_t offset = particle - src->particles;
+	if (offset < 0 || offset % src->particleStride != 0 || offset / src->particleStride >= count)
+		return;
+
+	ParticleSlot& slot = ParticleSlots[s][offset / src->particleStride];
+	slot.bornTick = InterpTickCounter;
+
+	// Other cars' smoke is the only effect not emitted for the player car.
+	static void* const ocKemuInit = Module::exe_ptr(GameAddr::EFPTL_InitParticleCallBackOcKemu);
+	slot.owner = src->bornFunc == ocKemuInit ? SmokeOwner : CarEventFirst;
+}
+
+static void CaptureParticlePrev()
+{
+	for (int s = 0; s < NLPartSourceCount; s++)
+	{
+		const NLPartSource& src = Game::nl_part_src[s];
+		const int count = src.flags < 0 ? ParticleSlotCount(src) : 0;
+		ParticlePrevBuffer[s] = src.particles;
+
+		for (int i = 0; i < NLPartMaxParticles; i++)
+		{
+			ParticleSlot& slot = ParticleSlots[s][i];
+			slot.prevLive = false;
+			if (i >= count)
+				continue;
+
+			const NLPartParticle* particle = ParticleAt(src, i);
+			slot.prevLive = ParticleLive(particle);
+			slot.prevPos = particle->pos;
+		}
+	}
+}
 
 static void RestoreParticles()
 {
@@ -613,19 +711,17 @@ static void RestoreParticles()
 	for (int s = 0; s < NLPartSourceCount; s++)
 	{
 		const NLPartSource& src = Game::nl_part_src[s];
-		if (!src.particles || src.particleStride <= 0)
-			continue;
+		const int count = ParticleSlotCount(src);
 
-		const int count = std::min(src.particleCount, NLPartMaxParticles);
-		for (int i = 0; i < count; i++)
+		for (int i = 0; i < NLPartMaxParticles; i++)
 		{
-			if (!ParticleEntryOverridden[s][i])
+			ParticleSlot& slot = ParticleSlots[s][i];
+			if (!slot.overridden)
 				continue;
 
-			auto* particle = reinterpret_cast<NLPartParticle*>(
-				src.particles + size_t(src.particleStride) * size_t(i));
-			particle->pos = ParticleRealPos[s][i];
-			ParticleEntryOverridden[s][i] = false;
+			if (i < count)
+				ParticleAt(src, i)->pos = slot.realPos;
+			slot.overridden = false;
 		}
 	}
 
@@ -634,77 +730,168 @@ static void RestoreParticles()
 
 static void InterpolateParticles(float alpha)
 {
-	// Applying twice without a Reset in between would shift an already shifted
+	// Applying twice without a Reset in between would move an already moved
 	// position.
 	RestoreParticles();
 
 	int sourcesSeen = 0;
-	int moved = 0;
-	float lastShift = 0.0f;
+	int lerped = 0;
+	int newborn = 0;
 
 	if (Debug.doParticles && Game::nl_part_src)
 	{
-		const float back = (1.0f - alpha) * Debug.particleOffsetScale;
-
-		if (EVWORK_CAR* plCar = Game::pl_car())
-		{
-			CarDispLag.x = plCar->position_14.x - plCar->disp_prev_pos_16C.x;
-			CarDispLag.y = plCar->position_14.y - plCar->disp_prev_pos_16C.y;
-			CarDispLag.z = plCar->position_14.z - plCar->disp_prev_pos_16C.z;
-		}
-		else
-		{
-			CarDispLag = D3DVECTOR{ 0.0f, 0.0f, 0.0f };
-		}
+		D3DVECTOR lag[CarEventCount];
+		for (int k = 0; k < CarEventCount; k++)
+			lag[k] = CarDrawLag(CarEventFirst + k, alpha);
 
 		for (int s = 0; s < NLPartSourceCount; s++)
 		{
-			NLPartSource& src = Game::nl_part_src[s];
+			const NLPartSource& src = Game::nl_part_src[s];
 
 			// Same test ParticleEfc_Ctrl and nlParticleDraw use to skip a source.
-			if (src.flags >= 0 || !src.particles || src.particleStride <= 0 || src.particleCount <= 0)
+			const int count = ParticleSlotCount(src);
+			if (src.flags >= 0 || count == 0)
 				continue;
 
 			sourcesSeen++;
+			const bool prevValid = ParticlePrevBuffer[s] == src.particles;
 
-			const int count = std::min(src.particleCount, NLPartMaxParticles);
 			for (int i = 0; i < count; i++)
 			{
-				auto* particle = reinterpret_cast<NLPartParticle*>(
-					src.particles + size_t(src.particleStride) * size_t(i));
-
-				// nlParticleGetWork treats a null controller as a free slot and
-				// the draw tests the flags sign, so a particle has to pass both
-				// to be on screen.
-				if (!particle->ctrlFunc || particle->flags >= 0)
+				NLPartParticle* particle = ParticleAt(src, i);
+				if (!ParticleLive(particle))
 					continue;
 
-				ParticleRealPos[s][i] = particle->pos;
-				ParticleEntryOverridden[s][i] = true;
+				ParticleSlot& slot = ParticleSlots[s][i];
+				D3DVECTOR drawn;
+
+				if (slot.bornTick == InterpTickCounter)
+				{
+					const D3DVECTOR& l = lag[slot.owner - CarEventFirst];
+					drawn = D3DVECTOR{ particle->pos.x - l.x, particle->pos.y - l.y, particle->pos.z - l.z };
+					newborn++;
+				}
+				else if (prevValid && slot.prevLive)
+				{
+					LerpVec(drawn, slot.prevPos, particle->pos, alpha);
+					lerped++;
+				}
+				else
+				{
+					continue;
+				}
+
+				slot.realPos = particle->pos;
+				slot.overridden = true;
 				ParticlesOverridden = true;
-
-				const D3DVECTOR basis = Debug.particleUseDispLag ? CarDispLag : particle->vel;
-				const D3DVECTOR shift{ basis.x * back, basis.y * back, basis.z * back };
-
-				particle->pos.x -= shift.x;
-				particle->pos.y -= shift.y;
-				particle->pos.z -= shift.z;
-
-				moved++;
-				lastShift = std::sqrt(shift.x * shift.x + shift.y * shift.y + shift.z * shift.z);
+				particle->pos = drawn;
 			}
 		}
 	}
 
 #ifdef _DEBUG
 	Debug.particleSourcesSeen = sourcesSeen;
-	Debug.particlesMoved = moved;
-	Debug.particleLastShift = lastShift;
-	Debug.carDispLag = std::sqrt(CarDispLag.x * CarDispLag.x
-		+ CarDispLag.y * CarDispLag.y + CarDispLag.z * CarDispLag.z);
+	Debug.particlesLerped = lerped;
+	Debug.particlesNewborn = newborn;
+	if (const EVWORK_CAR* car = Game::pl_car())
+	{
+		const float dx = car->position_14.x - car->disp_prev_pos_16C.x;
+		const float dy = car->position_14.y - car->disp_prev_pos_16C.y;
+		const float dz = car->position_14.z - car->disp_prev_pos_16C.z;
+		Debug.carDispLag = std::sqrt(dx * dx + dy * dy + dz * dz);
+	}
 #else
-	(void)sourcesSeen; (void)moved; (void)lastShift;
+	(void)sourcesSeen; (void)lerped; (void)newborn;
 #endif
+}
+
+// --- Tyre marks ---
+//
+// tire_mark_req lays the player's tyre marks once per tick, each a quad from
+// the last point marked to the tyre's tick position, into ring buffers that
+// tire_mark_disp draws whole. The quad laid in the last tick reaches where the
+// tyre is at the end of that tick, ahead of where the car is drawn, so its
+// leading edge is pulled back by the car's display lag. Older quads end where
+// the tyre really was and stay put.
+//
+// Unwound before the next tick, so the buffers keep the points the game gave
+// them.
+
+// tire_mark_req lays at most one quad per tyre each tick.
+static constexpr int TireMarkMaxQuadsPerTick = 8;
+
+// Vertices tire_mark_req_sub builds from the tyre's current point; the other
+// three sit on the previous one.
+static constexpr int TireMarkLeadVerts[] = { 0, 1, 3 };
+
+struct TireMarkLead
+{
+	TireMarkVertex* quad;
+	D3DVECTOR realPos[std::size(TireMarkLeadVerts)];
+};
+static TireMarkLead TireMarkLeads[TireMarkMaxQuadsPerTick]{};
+static int TireMarkLeadCount = 0;
+static bool TireMarksOverridden = false;
+
+static SafetyHookMid TireMarkSet_hook = {};
+static void TireMarkSet_dest(SafetyHookContext& ctx)
+{
+	if (!InterpCollecting || TireMarkLeadCount >= TireMarkMaxQuadsPerTick)
+		return;
+
+	const int queue = reinterpret_cast<int*>(ctx.esp)[2]; // [esp]=retaddr, [1]=quad
+	if (queue < 0 || queue >= TireMarkQueueCount)
+		return;
+
+	const TireMarkQueue& q = Game::tire_mark_queue[queue];
+	if (!q.quads || q.writeIndex < 0 || q.writeIndex >= q.quadCount)
+		return;
+
+	TireMarkLeads[TireMarkLeadCount++].quad = q.quads + size_t(q.writeIndex) * TireMarkQuadVerts;
+}
+
+static void RestoreTireMarks()
+{
+	if (!TireMarksOverridden)
+		return;
+
+	for (int i = 0; i < TireMarkLeadCount; i++)
+	{
+		const TireMarkLead& lead = TireMarkLeads[i];
+		for (size_t k = 0; k < std::size(TireMarkLeadVerts); k++)
+			lead.quad[TireMarkLeadVerts[k]].pos = lead.realPos[k];
+	}
+
+	TireMarksOverridden = false;
+}
+
+static void InterpolateTireMarks(float alpha)
+{
+	RestoreTireMarks();
+
+#ifdef _DEBUG
+	Debug.tireMarkQuads = TireMarkLeadCount;
+#endif
+
+	if (!Debug.doTireMarks || TireMarkLeadCount == 0)
+		return;
+
+	const D3DVECTOR lag = CarDrawLag(CarEventFirst, alpha);
+
+	for (int i = 0; i < TireMarkLeadCount; i++)
+	{
+		TireMarkLead& lead = TireMarkLeads[i];
+		for (size_t k = 0; k < std::size(TireMarkLeadVerts); k++)
+		{
+			D3DVECTOR& pos = lead.quad[TireMarkLeadVerts[k]].pos;
+			lead.realPos[k] = pos;
+			pos.x -= lag.x;
+			pos.y -= lag.y;
+			pos.z -= lag.z;
+		}
+	}
+
+	TireMarksOverridden = true;
 }
 
 // --- Heart Attack mission sprites (hit the ghosts etc) ---
@@ -908,9 +1095,10 @@ void AfterTicks(double qpcFreqMs)
 		InterpolateHartRot(effectiveAlpha);
 	}
 
-	// Particles only step on a tick, so without this they lead the rest of the
-	// world by up to a tick.
+	// Particles and tyre marks only change on a tick, so without these they
+	// lead the rest of the world by up to a tick.
 	InterpolateParticles(effectiveAlpha);
+	InterpolateTireMarks(effectiveAlpha);
 
 	// Stage load-in scale.
 	if (Debug.doStageScale && StageScalePrevValid && !StageScaleOverridden)
@@ -1110,6 +1298,7 @@ void Reset()
 	RestoreHeartWorld();
 	RestoreConnections();
 	RestoreParticles();
+	RestoreTireMarks();
 	RestoreStageScale();
 }
 
@@ -1130,6 +1319,8 @@ void BeforeTick()
 
 		StageScalePrev = *Game::stage_disp_scale;
 		StageScalePrevValid = true;
+
+		CaptureParticlePrev();
 	}
 
 	// Drives the prev<-cur shift for objects we track ourselves, so it happens
@@ -1140,6 +1331,7 @@ void BeforeTick()
 	// tick's set is what we replay against.
 	InterpCars.clear();
 	InterpChars.clear();
+	TireMarkLeadCount = 0;
 	InterpCollecting = true;
 }
 
@@ -1180,6 +1372,17 @@ bool Apply()
 	// Attached-heart pulse: rewrite the computed animation angle in-register.
 	HeartPulse_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::HeartDisp_PulseAngle), HeartPulse_dest);
 	if (!HeartPulse_hook)
+		return false;
+
+	// Particles: record the tick each one is born in and the car it belongs to.
+	ParticleBorn_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::nlParticleBorn), ParticleBorn_dest);
+	OcTireSmoke_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::OcTireSmokeReq_Sub), OcTireSmoke_dest);
+	if (!ParticleBorn_hook || !OcTireSmoke_hook)
+		return false;
+
+	// Tyre marks: record the quads laid each tick.
+	TireMarkSet_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::tire_mark_set_quere), TireMarkSet_dest);
+	if (!TireMarkSet_hook)
 		return false;
 
 	// Heart Attack mission markers: hand the sprite the car's drawn position

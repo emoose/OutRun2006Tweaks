@@ -45,6 +45,10 @@ namespace GameAddr
 	// push ebp in HeartDisp_car_heart, where ebp holds the attached-heart
 	// animation angle - used for both Sinf (bob/squash) and mxRotateY (spin).
 	constexpr int HeartDisp_PulseAngle = 0x5B43A;
+	constexpr int nlParticleBorn = 0x18350;          // __usercall, particle in edi
+	constexpr int OcTireSmokeReq_Sub = 0x1CED0;      // __usercall, car_tire_info entry in eax
+	constexpr int EFPTL_InitParticleCallBackOcKemu = 0x1D270;
+	constexpr int tire_mark_set_quere = 0x862C0;     // (const TireMarkVertex* quad, int queue)
 
 	// Joining a host, and the LAN / online server lists the join paths pick it from
 	constexpr int Network_RecvFrom = 0x91A90;
@@ -260,6 +264,12 @@ namespace Game
 	inline float* hart_rot_f = nullptr;                    // 0x804384
 	// Particle sources, walked by ParticleEfc_Ctrl and nlParticleDraw.
 	inline NLPartSource* nl_part_src = nullptr;            // 0x8A8D18
+	// Source nlParticleGetWork last handed out, which nlParticleBorn fills from.
+	inline NLPartSource** g_p_partsrc = nullptr;           // 0x95AF50
+	inline TireMarkQueue* tire_mark_queue = nullptr;       // 0x64FE1C
+	// Per-tyre state built each tick by MakePlcarParam / MakeOccarParam: 0x5C per
+	// tyre, four tyres per car, cars in event order from event 8.
+	inline uint8_t* car_tire_info = nullptr;               // 0x934448
 	inline mxCalcPoint_fn mxCalcPoint = nullptr;  // 0x40A7D0
 
 	inline fn_0args ReadIO = nullptr;
@@ -514,6 +524,9 @@ namespace Game
 		connection_tbl = Module::exe_ptr<ConnectionEntry>(0x400AF8);
 		hart_rot_f = Module::exe_ptr<float>(0x404384);
 		nl_part_src = Module::exe_ptr<NLPartSource>(0x4A8D18);
+		g_p_partsrc = Module::exe_ptr<NLPartSource*>(0x55AF50);
+		tire_mark_queue = Module::exe_ptr<TireMarkQueue>(0x24FE1C);
+		car_tire_info = Module::exe_ptr<uint8_t>(0x534448);
 		mxCalcPoint = Module::fn_ptr<mxCalcPoint_fn>(0xA7D0);
 		CalcCharMatrixAddr = reinterpret_cast<uintptr_t>(Module::exe_ptr(GameAddr::CalcCharMatrix));
 

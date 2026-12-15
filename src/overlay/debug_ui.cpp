@@ -42,13 +42,10 @@ class DebugWindow : public OverlayWindow
 		ImGui::Checkbox("Cars", &d.doCars);
 		ImGui::SameLine(); ImGui::Checkbox("Camera", &d.doCamera);
 		ImGui::SameLine(); ImGui::Checkbox("Particles", &d.doParticles);
+		ImGui::SameLine(); ImGui::Checkbox("Tyre marks", &d.doTireMarks);
 		ImGui::Checkbox("Connections", &d.doConnections);
 		ImGui::SameLine(); ImGui::Checkbox("Hearts", &d.doHearts);
 		ImGui::SameLine(); ImGui::Checkbox("Stage scale", &d.doStageScale);
-
-		ImGui::Checkbox("Shift particles along car display lag (off = particle velocity)",
-			&d.particleUseDispLag);
-		ImGui::SliderFloat("Particle shift x", &d.particleOffsetScale, 0.0f, 20.0f, "%.1f");
 
 #ifdef _DEBUG
 		ImGui::Text("alpha %.4f (effective %.4f)", d.alpha, d.effectiveAlpha);
@@ -59,20 +56,9 @@ class DebugWindow : public OverlayWindow
 			ImGui::TextColored(ImVec4(1, 0.7f, 0.2f, 1), "effective alpha 1.0, nothing to interpolate");
 
 		ImGui::Text("Cars replayed: %d", d.carsReplayed);
-		ImGui::Text("Particles: %d sources, %d shifted, last %.4f, car lag %.4f",
-			d.particleSourcesSeen, d.particlesMoved, d.particleLastShift, d.carDispLag);
-
-		// matrix_B0 holds the transform the car is drawn with, position_14 the
-		// tick position the particles were emitted against, so the gap between
-		// them is the shift particles need. Applied should match it.
-		if (EVWORK_CAR* plc = Game::pl_car())
-		{
-			const float nx = plc->matrix_B0._41 - plc->position_14.x;
-			const float ny = plc->matrix_B0._42 - plc->position_14.y;
-			const float nz = plc->matrix_B0._43 - plc->position_14.z;
-			ImGui::Text("Shift needed %.4f, applied %.4f",
-				sqrtf(nx * nx + ny * ny + nz * nz), d.particleLastShift);
-		}
+		ImGui::Text("Particles: %d sources, %d lerped, %d newborn", d.particleSourcesSeen,
+			d.particlesLerped, d.particlesNewborn);
+		ImGui::Text("Tyre mark quads: %d, car lag %.4f", d.tireMarkQuads, d.carDispLag);
 #endif
 	}
 
