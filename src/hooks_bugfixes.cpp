@@ -26,6 +26,8 @@ namespace Settings
 		"Fixes the car shine: the specular highlights were worked out for the side of the car facing away from the light, "
 		"so they rarely showed. Also lets mesh materials (the F50's rear grille) mask their highlight with the mesh pattern, "
 		"as the arcade does." };
+	Setting<bool> FixRevLightGlow{ "Bugfixes", "FixRevLightGlow", true,
+		"Draws the lit REV light with an additive glow, as the Xbox versions do, instead of a solid red disc." };
 	Setting<bool> FixParticleRendering{ "Bugfixes", "FixParticleRendering", true,
 		"Fixes rendering of grass & gravel particles to match up with the console versions, and fixes issue with fireworks on Metropolis." };
 	Setting<bool> HideOnlineSigninText{ "Bugfixes", "HideOnlineSigninText", false,
@@ -1500,6 +1502,53 @@ public:
 	static FixSpecularSign instance;
 };
 FixSpecularSign FixSpecularSign::instance;
+
+class FixRevLightGlow : public Hook
+{
+	// The HUD draws the lit REV light (sprite 0x30002) through 0x42D5F0; its last argument is the sprite flags,
+	// pushed as an immediate. The low byte picks the blend: bits 0-3 DESTBLEND, bits 4-7 SRCBLEND (D3DBLEND - 1),
+	// 0 = the default (SRCALPHA / INVSRCALPHA). The Xbox draws this sprite additively: SRCALPHA / ONE = 0x41.
+	// The sprite's bright core sits right of its centre (a darker rim fills the left); the solid draw hid that, but
+	// drawn additively the core lands ~4 HUD units right of the lamp socket, so we also move it 4 units left.
+	static constexpr int RevLight_Call_Addr = 0xB90E1; // push 0x8000; push -1; push 5.0f; push 0x12 (y); push 0x28 (x)
+	static constexpr uint8_t Call_Orig[] = { 0x68, 0x00, 0x80, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0x00, 0x00, 0xA0, 0x40, 0x6A, 0x12, 0x6A, 0x28 };
+	static constexpr int Flags_Offset = 1;
+	static constexpr int X_Offset = 15;
+	static constexpr uint32_t Flags_Additive = 0x8041;
+	static constexpr uint8_t X_Centred = 0x28 - 4;
+
+public:
+	std::string_view description() override
+	{
+		return "FixRevLightGlow";
+	}
+
+	bool validate() override
+	{
+		return Settings::FixRevLightGlow;
+	}
+
+	void declare_settings() override
+	{
+		Settings::FixRevLightGlow.needs_restart();
+	}
+
+	bool apply() override
+	{
+		uint8_t* code = Module::exe_ptr<uint8_t>(RevLight_Call_Addr);
+		if (memcmp(code, Call_Orig, sizeof(Call_Orig)) != 0)
+		{
+			spdlog::error("FixRevLightGlow: unexpected code at the REV light draw, not patching");
+			return false;
+		}
+		Memory::VP::Patch<uint32_t>(code + Flags_Offset, Flags_Additive);
+		Memory::VP::Patch<uint8_t>(code + X_Offset, X_Centred);
+		return true;
+	}
+
+	static FixRevLightGlow instance;
+};
+FixRevLightGlow FixRevLightGlow::instance;
 
 // While a car's lights are on, its headlight beam is drawn part way through a run of model draws, and that draw
 // changes stage 0's texture, sampler and texture stage states and empties stages 1 to 3 straight on the device.
