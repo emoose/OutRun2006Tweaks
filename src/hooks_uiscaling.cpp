@@ -774,6 +774,7 @@ class HUDArcadeLayout : public Hook
 		{ 0xB90A9, 0, false, 17.0f, false }, //   by UI scaling), and its shift lamp 0x2C0115: with the dial
 		{ 0xB90EF, 0, false, 17.0f, false }, //   lit shift lamp 0x30002 (0x42D5F0, int y 0x12 just pushed), on the lamp
 		{ 0xBCDF7, 8, true, 0.0f, true },    // Heart Attack girlfriend 0x2C006D (HeartAttackGirlfriendOffsetY)
+		{ 0x81B43, 8, true, 0.0f, true },    // main-menu Heart Attack (girl chosen): silhouette 0x460064 / 0x2C006D / 0x460063 by girl
 	};
 	static constexpr int FrameCall = 0xBEBD4;  // put 0x2C0030 (HUD frame: labels + heart x)
 	static constexpr int FrameAfter = 0xBEBD9;
