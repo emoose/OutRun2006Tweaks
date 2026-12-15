@@ -24,6 +24,10 @@ namespace Settings
 		"Likely not console-accurate, but can help reduce the aliasing with Factor = 4 or higher." };
 	Setting<bool> RestoreXboxBrightness{ "Graphics", "RestoreXboxBrightness", false,
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
+	Setting<bool> RestoreXboxShading{ "Graphics", "RestoreXboxShading", true,
+		"Restores shading the PC port dropped: car paint highlights, and the reflections and texture layers missing on traffic cars, rival cars and some course objects." };
+	Setting<bool> ForcePixelShader14{ "Graphics", "ForcePixelShader14", false,
+		"Builds the game's pixel shaders as ps_1_4, which it otherwise only does on AMD cards." };
 
 	Setting<bool> UseHiDefCharacters{ "Graphics", "UseHiDefCharacters", true,
 		"Forces hi-def versions of Alberto/Jennifer/Clarissa during gameplay." };
@@ -177,6 +181,30 @@ public:
 };
 RestoreCarBaseShadow RestoreCarBaseShadow::instance;
 
+// psSetTextureColorOp is __usercall: eax is the stage, edx the op.
+static uintptr_t PsSetTextureColorOp_Ptr = 0;
+static __declspec(naked) void CallPsSetTextureColorOp(uint32_t /*stage*/, uint32_t /*op*/)
+{
+	__asm
+	{
+		push ebp
+		mov  ebp, esp
+		push ebx
+		push esi
+		push edi
+		mov  eax, [ebp + 8]
+		mov  edx, [ebp + 12]
+		mov  ecx, PsSetTextureColorOp_Ptr
+		call ecx
+		pop  edi
+		pop  esi
+		pop  ebx
+		mov  esp, ebp
+		pop  ebp
+		ret
+	}
+}
+
 // Restores the console's lighting dynamic range, which the PC port didn't make
 // use of, costing roughly a third of the sun on surfaces facing it.
 //
@@ -202,16 +230,45 @@ class RestoreXboxBrightness : public Hook
 	//
 	// The hook adds the missing write where the shader is bound. esi holds the
 	// shader entry there, and its third word is the id.
+	//
+	// When the flag changes, stage 0's colour op is also replayed, as the console
+	// does. Without it a material whose texture state matches the previous draw
+	// never rebuilds the pixel shader, so vsSetLightIntensity never runs for it.
+	// After vsResetLight (which zeroes the flag and puts the full light diffuse
+	// and c16 = 1 back) that draw keeps the doubling from before the reset
+	// with unhalved lighting under it, and comes out twice as bright.
 	static constexpr int SelectVertexShader_IdBranch_Addr = 0x106E9;
 	static constexpr int Modulate2xFlag_Addr = 0x49EDD0;
 	static constexpr int ShaderEntry_Id = 2;
+	static constexpr int TextureColorOp_Addr = 0x49B5E4;
+	static constexpr uint32_t Op_Custom = 27;
 
 	inline static SafetyHookMid SelectVertexShader_hook = {};
 	static void SelectVertexShader_dest(safetyhook::Context& ctx)
 	{
 		const uint32_t* entry = reinterpret_cast<const uint32_t*>(ctx.esi);
-		if (entry)
-			*Module::exe_ptr<uint32_t>(Modulate2xFlag_Addr) = entry[ShaderEntry_Id];
+		if (!entry)
+			return;
+
+		uint32_t* flag = Module::exe_ptr<uint32_t>(Modulate2xFlag_Addr);
+		if (*flag == entry[ShaderEntry_Id])
+			return;
+		*flag = entry[ShaderEntry_Id];
+
+		if (!Settings::RestoreXboxBrightness)
+			return;
+
+		// The stored op is the promoted one, so a MODULATE2X that came from
+		// promotion goes back in as the MODULATE that was asked for.
+		uint32_t* colorOp = Module::exe_ptr<uint32_t>(TextureColorOp_Addr);
+		uint32_t op = colorOp[0];
+		if (op >= Op_Custom)
+			return;
+		if (op == Op_Modulate2x && *Module::exe_ptr<uint32_t>(IntensityState_Addr) == 1)
+			op = Op_Modulate;
+
+		colorOp[0] = Op_Custom;
+		CallPsSetTextureColorOp(0, op);
 	}
 
 	// (2) The promotion has to be redone for every material. psSetTextureColorOp
@@ -280,6 +337,7 @@ public:
 		Memory::VP::Nop(Module::exe_ptr(PsSetTextureColorOp_Inline_Addr),
 			PsSetTextureColorOp_Inline_Size);
 
+		PsSetTextureColorOp_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(PsSetTextureColorOp_Addr));
 		SelectVertexShader_hook = safetyhook::create_mid(
 			Module::exe_ptr(SelectVertexShader_IdBranch_Addr), SelectVertexShader_dest);
 		PsSetTextureColorOp_hook = safetyhook::create_mid(
@@ -291,6 +349,484 @@ public:
 	static RestoreXboxBrightness instance;
 };
 RestoreXboxBrightness RestoreXboxBrightness::instance;
+
+// BuildPixelShaderFromCombiners_mb assembles each pixel shader from ps_1_x
+// snippets looked up by the combiner encoding the material set up, standing in
+// for the console's register combiners. Three things go missing on the way, and
+// the builder is replaced by a copy that fixes them:
+//
+// (1) Stage 2 and 3 rows. The tables carry stage 0 and 1 rows only, apart from
+// the shadow and headlight, so a texture on stage 2 or 3 with a plain modulate
+// or env map has no row and is silently dropped: twelve of the traffic car
+// materials lose their reflection, and Bay Area and the shared course objects
+// lose a cube mapped layer. A stage 2 or 3 key is the stage 1 key with t2 or t3
+// in place of t1, so the stage 1 row is used with the register swapped back.
+// The base program, the texture loads, is generated the same way when the
+// table has no row for that combination of stages.
+//
+// (2) Specular. The console's combiner stages can write v1, the vertex
+// specular, and its final combiner adds v1 last, so a stage can mask or tint the
+// highlight first. Env mapped paint turns it into specular * paint colour *
+// (1 - paint alpha) * 4, the traffic cars mask it with a second texture, and
+// paint with its env map on stage 0 zeroes it. ps_1_x cannot write v1, so the
+// builder drops every entry whose output is v1 and adds the specular as the
+// vertex shader left it. Here those entries write a stand-in in a temp register,
+// r1 in ps_1_1 and r5 in ps_1_4 (the registers the tables give combiner r1): the
+// first reads the real v1, later ones read the stand-in, and the tail adds it.
+// A shader still using combiner r1 after that point is built without them.
+//
+// (3) The texture alpha blend rows, t * t.a + previous * (1 - t.a), are two
+// instructions with combiner r1 as scratch, which the console's one combiner
+// stage never touches, so anything held in r1 across stages is lost. They are
+// replaced with a single lrp. The game's own ps_1_1 stage 0 row also reads
+// 1 - t1.w, copied from the stage 1 row, and is corrected for the game's builder,
+// which is still used when a shader here fails to assemble.
+class RebuildPixelShaders : public Hook
+{
+	static constexpr int BuildPixelShader_Addr = 0xB200;
+	static constexpr int UsePs14_Addr = 0x340C9C;
+	static constexpr int CurrentShader_Addr = 0x55AEE8;
+
+	// st_psd, as ConstructPixelShaderProgram lays it out: per combiner entry the
+	// alpha and colour inputs and outputs, then the entry count and texture modes.
+	static constexpr int Psd_Addr = 0x49BC28;
+	static constexpr size_t Psd_Size = 0x108;
+	static constexpr int PsdAlphaIn_Addr = 0x49BC28;
+	static constexpr int PsdAlphaOut_Addr = 0x49BC9C;
+	static constexpr int PsdRgbIn_Addr = 0x49BCC0;
+	static constexpr int PsdRgbOut_Addr = 0x49BCF0;
+	static constexpr int PsdCount_Addr = 0x49BD14;
+	static constexpr int PsdTextureModes_Addr = 0x49BD18;
+	static constexpr uint32_t MaxEntries = 9;
+
+	// Rows of { key, key2, snippet }; a snippet's first token is a version token
+	// that isn't copied. The ps_1_1 prelude and the tails are copied whole.
+	static constexpr int Ps11Prelude_Addr = 0x21E9C8;
+	static constexpr int BaseProg_ps11_Addr = 0x21F560;
+	static constexpr int BaseProg_ps14_Addr = 0x21F5D0;
+	static constexpr int ColorOp_ps11_Addr = 0x21F320;
+	static constexpr int ColorOp_ps14_Addr = 0x21F440;
+	static constexpr int AlphaOp_ps11_Addr = 0x21F240;
+	static constexpr int AlphaOp_ps14_Addr = 0x21F2B0;
+	static constexpr int Tail_ps11_Addr = 0x21EDC8;
+	static constexpr int Tail_ps14_Addr = 0x21F21C;
+	static constexpr int BaseProgRows = 9;
+	static constexpr int ColorOpRows = 24;
+	static constexpr int AlphaOpRows = 9;
+
+	static constexpr int Ps11TextureAlphaBlend_Operand_Addr = 0x21EB8C;
+	static constexpr uint32_t Operand_InvT1Alpha = 0xB6FF0001;
+	static constexpr uint32_t Operand_InvT0Alpha = 0xB6FF0000;
+
+	static constexpr uint32_t EndToken = 0x0000FFFF;
+	static constexpr uint32_t V1Source = 0x90E40001;
+
+	// Combiner operand bytes: low nibble the register, 0x10 the alpha channel,
+	// top three bits the input mapping (0 identity, 0x20 invert).
+	static constexpr uint32_t CombinerReg_Zero = 0x0;
+	static constexpr uint32_t CombinerReg_C0 = 0x1;
+	static constexpr uint32_t CombinerReg_C1 = 0x2;
+	static constexpr uint32_t CombinerReg_V0 = 0x4;
+	static constexpr uint32_t CombinerReg_V1 = 0x5;
+	static constexpr uint32_t CombinerReg_T0 = 0x8;
+	static constexpr uint32_t CombinerReg_T1 = 0x9;
+	static constexpr uint32_t CombinerReg_T3 = 0xB;
+	static constexpr uint32_t CombinerReg_R1 = 0xD;
+
+	// Shader token register types
+	static constexpr uint32_t RegType_Temp = 0;
+	static constexpr uint32_t RegType_Texture = 3;
+
+	static uint32_t RegisterType(uint32_t token)
+	{
+		return ((token >> 28) & 7) | ((token >> 8) & 0x18);
+	}
+
+	struct SnippetOverride
+	{
+		uint32_t key, key2;
+		uint32_t ps11[6], ps14[6]; // version token, lrp, dst, 3 sources
+	};
+	static constexpr SnippetOverride ColorOverrides[] =
+	{
+		// stage 0: lrp r0.xyz, t0.w, t0, v0
+		{ 0x08180438, 0x00C00,
+			{ 0xFFFF0101, 0x00000012, 0x80070000, 0xB0FF0000, 0xB0E40000, 0x90E40000 },
+			{ 0xFFFF0104, 0x00000012, 0x80070004, 0x80FF0000, 0x80E40000, 0x90E40000 } },
+		// stage 1: lrp r0.xyz, t1.w, t1, r0
+		{ 0x09190C39, 0x00C00,
+			{ 0xFFFF0101, 0x00000012, 0x80070000, 0xB0FF0001, 0xB0E40001, 0x80E40000 },
+			{ 0xFFFF0104, 0x00000012, 0x80070004, 0x80FF0001, 0x80E40001, 0x80E40004 } },
+	};
+
+	// Override snippets carry no end token; AppendSnippet stops at their size.
+	static const uint32_t* FindOverride(int tableAddr, uint32_t key, uint32_t key2, bool ps14, size_t& size)
+	{
+		if (tableAddr != ColorOp_ps11_Addr && tableAddr != ColorOp_ps14_Addr)
+			return nullptr;
+		for (const auto& o : ColorOverrides)
+			if (o.key == key && o.key2 == key2)
+			{
+				size = std::size(o.ps11);
+				return ps14 ? o.ps14 : o.ps11;
+			}
+		return nullptr;
+	}
+
+	static const uint32_t* FindSnippet(int tableAddr, int rows, uint32_t key, uint32_t key2, bool matchKey2)
+	{
+		const uint32_t* table = Module::exe_ptr<uint32_t>(tableAddr);
+		for (int i = 0; i < rows; i++)
+		{
+			const uint32_t* row = table + i * 3;
+			if (row[0] == key && (!matchKey2 || row[1] == key2))
+				return reinterpret_cast<const uint32_t*>(uintptr_t(row[2]));
+		}
+		return nullptr;
+	}
+
+	// Copies a snippet, moving its stage 1 texture to `stage` when that isn't 1.
+	// Texture n is tn in ps_1_1 and rn in ps_1_4, where the tables never use r1 for
+	// anything else.
+	static void AppendSnippet(std::vector<uint32_t>& out, const uint32_t* snippet, bool ps14, uint32_t stage = 1, size_t size = 0)
+	{
+		const uint32_t textureType = ps14 ? RegType_Temp : RegType_Texture;
+		for (const uint32_t* t = snippet + 1; size ? t < snippet + size : *t != EndToken; t++)
+		{
+			uint32_t token = *t;
+			if (stage != 1 && (token & 0x80000000) && RegisterType(token) == textureType && (token & 0x7FF) == 1)
+				token = (token & ~0x7FFu) | stage;
+			out.push_back(token);
+		}
+	}
+
+	// A stage 2 or 3 key with its texture written as t1, or 0 when the key reads
+	// no stage 2 or 3 texture, mixes it with t1, or reads the stage's combiner
+	// constants, which sit in different registers for each stage.
+	static uint32_t KeyAsStage1(uint32_t key, uint32_t& stage)
+	{
+		stage = 0;
+		for (int i = 0; i < 4; i++)
+		{
+			const uint32_t reg = (key >> (i * 8)) & 0xF;
+			if (reg == CombinerReg_T1 || reg == CombinerReg_C0 || reg == CombinerReg_C1)
+				return 0;
+			if (reg > CombinerReg_T1 && reg <= CombinerReg_T3)
+			{
+				if (stage && stage != reg - CombinerReg_T0)
+					return 0;
+				stage = reg - CombinerReg_T0;
+			}
+		}
+		if (!stage)
+			return 0;
+
+		uint32_t result = key;
+		for (int i = 0; i < 4; i++)
+			if (((key >> (i * 8)) & 0xF) == CombinerReg_T0 + stage)
+				result = (result & ~(0xFu << (i * 8))) | (CombinerReg_T1 << (i * 8));
+		return result;
+	}
+
+	inline static std::set<std::pair<uint32_t, uint32_t>> LoggedMissing;
+
+	static bool AppendOp(std::vector<uint32_t>& out, int tableAddr, int rows, uint32_t key, uint32_t key2, bool ps14)
+	{
+		auto tryKey = [&](uint32_t k, uint32_t stage)
+		{
+			size_t size = 0;
+			if (const uint32_t* op = FindOverride(tableAddr, k, key2, ps14, size))
+			{
+				AppendSnippet(out, op, ps14, stage, size);
+				return true;
+			}
+			if (const uint32_t* op = FindSnippet(tableAddr, rows, k, key2, true))
+			{
+				AppendSnippet(out, op, ps14, stage);
+				return true;
+			}
+			return false;
+		};
+
+		if (tryKey(key, 1))
+			return true;
+
+		uint32_t stage;
+		const uint32_t stage1Key = KeyAsStage1(key, stage);
+		return stage1Key && tryKey(stage1Key, stage);
+	}
+
+	// Whether any instruction in tokens[from..] writes temp register n. Snippets
+	// hold no comments or defs, so every instruction is an opcode, a destination
+	// and its sources.
+	static bool WritesTemp(const std::vector<uint32_t>& tokens, size_t from, uint32_t n)
+	{
+		for (size_t i = from; i < tokens.size();)
+		{
+			uint32_t sources;
+			switch (tokens[i] & 0xFFFF)
+			{
+			case 0x01: sources = 1; break;                                  // mov
+			case 0x02: case 0x03: case 0x05: case 0x08: case 0x09: sources = 2; break; // add sub mul dp3 dp4
+			case 0x04: case 0x12: case 0x50: case 0x53: sources = 3; break; // mad lrp cnd cmp
+			default: return true;
+			}
+			if (i + 1 >= tokens.size())
+				return true;
+			const uint32_t dst = tokens[i + 1];
+			if (RegisterType(dst) == RegType_Temp && (dst & 0x7FF) == n)
+				return true;
+			i += 2 + sources;
+		}
+		return false;
+	}
+
+	static void LogMissing(const char* kind, uint32_t key, uint32_t key2)
+	{
+		if (LoggedMissing.insert({ key, key2 }).second)
+			spdlog::info("RebuildPixelShaders: no {} snippet for {:08X} / {:05X}, dropped as the game does", kind, key, key2);
+	}
+
+	static bool AppendBaseProgram(std::vector<uint32_t>& out, bool ps14)
+	{
+		const uint32_t modes = *Module::exe_ptr<uint32_t>(PsdTextureModes_Addr);
+		if (const uint32_t* base = FindSnippet(ps14 ? BaseProg_ps14_Addr : BaseProg_ps11_Addr, BaseProgRows, modes, 0, false))
+		{
+			AppendSnippet(out, base, ps14);
+			return true;
+		}
+
+		// Five bits of texture mode per stage; every row in the tables uses 1, a
+		// plain texture load.
+		for (uint32_t stage = 0; stage < 4; stage++)
+		{
+			const uint32_t mode = (modes >> (stage * 5)) & 0x1F;
+			if (mode == 0)
+				continue;
+			if (mode != 1)
+				return false;
+
+			if (ps14)
+				out.insert(out.end(), { 0x00000042, 0x800F0000 | stage, 0xB0E40000 | stage }); // texld rn, tn
+			else
+				out.insert(out.end(), { 0x00000042, 0xB00F0000 | stage }); // tex tn
+		}
+		return true;
+	}
+
+	static bool ByteUsesR1(uint32_t value)
+	{
+		for (int i = 0; i < 4; i++)
+			if (((value >> (i * 8)) & 0xF) == CombinerReg_R1)
+				return true;
+		return false;
+	}
+
+	static bool OutputUsesR1(uint32_t value)
+	{
+		return (value & 0xF) == CombinerReg_R1 || ((value >> 4) & 0xF) == CombinerReg_R1
+			|| ((value >> 8) & 0xF) == CombinerReg_R1;
+	}
+
+	// Source token for a combiner operand byte, or 0 if it can't be expressed.
+	static uint32_t Operand(uint32_t b, bool ps14, uint32_t standIn, bool standInLive)
+	{
+		const uint32_t reg = b & 0xF;
+		const uint32_t mapping = b & 0xE0;
+		if (mapping != 0x00 && mapping != 0x20)
+			return 0;
+
+		uint32_t token;
+		if (reg == CombinerReg_V1)
+			token = standInLive ? (0x80000000 | standIn) : 0x90000001;
+		else if (reg == CombinerReg_V0)
+			token = 0x90000000;
+		else if (reg >= CombinerReg_T0 && reg <= CombinerReg_T3)
+			token = ps14 ? (0x80000000 | (reg - CombinerReg_T0)) : (0xB0000000 | (reg - CombinerReg_T0));
+		else
+			return 0;
+
+		token |= (b & 0x10) ? 0x00FF0000 : 0x00E40000; // .w replicated, or .xyzw
+		if (mapping == 0x20)
+			token |= 0x06000000; // 1 - x
+		return token;
+	}
+
+	// One entry writing v1: AB only, CD and the sum discarded.
+	static bool EmitV1Entry(std::vector<uint32_t>& out, uint32_t in, uint32_t outWord, bool ps14, uint32_t standIn, bool standInLive)
+	{
+		if ((in & 0xFFFF) != 0 || (outWord & 0xF0F) != 0)
+			return false;
+
+		uint32_t shift;
+		switch (outWord >> 12)
+		{
+		case 0x00: shift = 0; break;
+		case 0x10: shift = 1; break; // _x2
+		case 0x20: shift = 2; break; // _x4
+		default: return false;
+		}
+		const uint32_t dst = 0x800F0000 | (shift << 24) | standIn;
+
+		const uint32_t a = in >> 24;
+		const uint32_t b = (in >> 16) & 0xFF;
+		if ((a & 0xF) == CombinerReg_Zero || (b & 0xF) == CombinerReg_Zero)
+		{
+			// Zero register times anything; an inverted zero would be 1 instead.
+			if (((a & 0xF) == CombinerReg_Zero && (a & 0xE0) != 0) || ((b & 0xF) == CombinerReg_Zero && (b & 0xE0) != 0))
+				return false;
+			out.insert(out.end(), { 0x00000003, 0x800F0000 | standIn, V1Source, V1Source }); // sub: v1 - v1
+			return true;
+		}
+
+		const uint32_t srcA = Operand(a, ps14, standIn, standInLive);
+		const uint32_t srcB = Operand(b, ps14, standIn, standInLive);
+		if (!srcA || !srcB)
+			return false;
+
+		out.insert(out.end(), { 0x00000005, dst, srcA, srcB }); // mul
+		return true;
+	}
+
+	static bool BuildTokens(std::vector<uint32_t>& out, bool emulateV1)
+	{
+		const bool ps14 = *Module::exe_ptr<uint8_t>(UsePs14_Addr) != 0;
+		const uint32_t standIn = ps14 ? 5 : 1;
+
+		out.clear();
+		out.push_back(ps14 ? 0xFFFF0104 : 0xFFFF0101);
+
+		if (!ps14)
+			for (const uint32_t* t = Module::exe_ptr<uint32_t>(Ps11Prelude_Addr); *t != EndToken; t++)
+				out.push_back(*t);
+
+		if (!AppendBaseProgram(out, ps14))
+			return false;
+
+		const uint32_t* alphaIn = Module::exe_ptr<uint32_t>(PsdAlphaIn_Addr);
+		const uint32_t* alphaOut = Module::exe_ptr<uint32_t>(PsdAlphaOut_Addr);
+		const uint32_t* rgbIn = Module::exe_ptr<uint32_t>(PsdRgbIn_Addr);
+		const uint32_t* rgbOut = Module::exe_ptr<uint32_t>(PsdRgbOut_Addr);
+		const uint32_t count = std::min<uint32_t>(*Module::exe_ptr<uint32_t>(PsdCount_Addr) & 0xF, MaxEntries);
+
+		bool standInLive = false;
+		for (uint32_t i = 0; i < count; i++)
+		{
+			if ((rgbOut[i] & 0xF0) == (CombinerReg_V1 << 4))
+			{
+				if (!emulateV1)
+					continue;
+				if (!EmitV1Entry(out, rgbIn[i], rgbOut[i], ps14, standIn, standInLive))
+					return false;
+				standInLive = true;
+				continue;
+			}
+
+			if (standInLive && (ByteUsesR1(rgbIn[i]) || OutputUsesR1(rgbOut[i])
+				|| ByteUsesR1(alphaIn[i]) || OutputUsesR1(alphaOut[i])))
+				return false;
+
+			const size_t entryStart = out.size();
+			if (!AppendOp(out, ps14 ? ColorOp_ps14_Addr : ColorOp_ps11_Addr, ColorOpRows, rgbIn[i], rgbOut[i], ps14))
+				LogMissing("colour", rgbIn[i], rgbOut[i]);
+			if (!AppendOp(out, ps14 ? AlphaOp_ps14_Addr : AlphaOp_ps11_Addr, AlphaOpRows, alphaIn[i], alphaOut[i], ps14))
+				LogMissing("alpha", alphaIn[i], alphaOut[i]);
+
+			// The stand-in shares a register with combiner r1, so a snippet using r1
+			// as scratch would overwrite it.
+			if (standInLive && WritesTemp(out, entryStart, standIn))
+				return false;
+		}
+
+		for (const uint32_t* t = Module::exe_ptr<uint32_t>(ps14 ? Tail_ps14_Addr : Tail_ps11_Addr); *t != EndToken; t++)
+			out.push_back(standInLive && *t == V1Source ? (0x80E40000 | standIn) : *t);
+		out.push_back(EndToken);
+		return true;
+	}
+
+	// The game keys its own cache on a CRC of st_psd; this keys on st_psd itself,
+	// plus the shader model.
+	inline static std::unordered_map<std::string, IDirect3DPixelShader9*> ShaderCache;
+
+	inline static SafetyHookInline BuildPixelShader_hook = {};
+	static IDirect3DPixelShader9* __cdecl BuildPixelShader_dest()
+	{
+		IDirect3DPixelShader9** current = Module::exe_ptr<IDirect3DPixelShader9*>(CurrentShader_Addr);
+		IDirect3DDevice9* device = Game::D3DDevice();
+		if (!device || !Settings::RestoreXboxShading)
+			return BuildPixelShader_hook.ccall<IDirect3DPixelShader9*>();
+
+		uint8_t* usePs14 = Module::exe_ptr<uint8_t>(UsePs14_Addr);
+		if (Settings::ForcePixelShader14)
+			*usePs14 = 1;
+
+		std::string key(reinterpret_cast<const char*>(Module::exe_ptr<uint8_t>(Psd_Addr)), Psd_Size);
+		key.push_back(char(*usePs14));
+
+		if (auto it = ShaderCache.find(key); it != ShaderCache.end())
+		{
+			*current = it->second;
+			return it->second;
+		}
+
+		std::vector<uint32_t> tokens;
+		IDirect3DPixelShader9* shader = nullptr;
+
+		if (BuildTokens(tokens, true) && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens.data()), &shader)))
+		{
+			shader = nullptr;
+			spdlog::warn("RebuildPixelShaders: shader with specular entries failed to assemble, built without them");
+		}
+
+		if (!shader && BuildTokens(tokens, false) && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens.data()), &shader)))
+		{
+			shader = nullptr;
+			spdlog::warn("RebuildPixelShaders: shader failed to assemble, falling back to the game's builder");
+			return BuildPixelShader_hook.ccall<IDirect3DPixelShader9*>();
+		}
+
+		ShaderCache.emplace(std::move(key), shader);
+		*current = shader;
+		return shader;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "RebuildPixelShaders";
+	}
+
+	static void PatchTextureAlphaBlendOperand(bool fix)
+	{
+		uint32_t* operand = Module::exe_ptr<uint32_t>(Ps11TextureAlphaBlend_Operand_Addr);
+		if (*operand != Operand_InvT1Alpha && *operand != Operand_InvT0Alpha)
+		{
+			spdlog::warn("RebuildPixelShaders: ps_1_1 texture alpha blend not as expected, left as is");
+			return;
+		}
+		Memory::VP::Patch(operand, fix ? Operand_InvT0Alpha : Operand_InvT1Alpha);
+	}
+
+	void declare_settings() override
+	{
+		Settings::ForcePixelShader14.hidden(true);
+		Settings::RestoreXboxShading.watch([] { PatchTextureAlphaBlendOperand(Settings::RestoreXboxShading); });
+	}
+
+	bool apply() override
+	{
+		PatchTextureAlphaBlendOperand(Settings::RestoreXboxShading);
+
+		// Always installed: the setting is read per build, so it can be switched while
+		// the game runs. Shaders the game's builder cached keep whichever operand was
+		// patched when they were built.
+		BuildPixelShader_hook = safetyhook::create_inline(Module::exe_ptr(BuildPixelShader_Addr), BuildPixelShader_dest);
+		return !!BuildPixelShader_hook;
+	}
+
+	static RebuildPixelShaders instance;
+};
+RebuildPixelShaders RebuildPixelShaders::instance;
 
 // Restores the console sky glow, which PC port mostly included but was disabled
 // in the code due to various issues.
@@ -329,27 +865,32 @@ class RestoreSkyGlow : public Hook
 	//
 	// Its key2 of 0x4C00 carries the one flag nibble set anywhere in either table,
 	// AB_CD_MUX, making the result (r0.a >= 0.5) ? exposure : 0 rather than the
-	// exposure everywhere. Multiplying by the alpha already in the register gives
-	// the same two outcomes for a cutout mask in one instruction.
+	// exposure everywhere. cnd is the same test, its -r0.a below half clamping to 0
+	// at the output. Scaling by r0.a instead would starve any material whose
+	// texture alpha is a mask rather than a cutout: car paint keeps its reflection
+	// mask there, and the extract weighs colour by alpha, so a sunlit roof would
+	// fall short of the glow.
 	static constexpr int AlphaOpTable_ps11_Entry0Snippet = 0x21F248;
 	static constexpr int AlphaOpTable_ps14_Entry0Snippet = 0x21F2B8;
 
 	// Alpha shader snippet for ps_1_1
 	static inline const uint32_t Snippet_ps11[] = {
 		0xFFFF0101, // not copied
-		0x00000005, // mul
+		0x00000050, // cnd
 		0x80080000, // r0.a
 		0x80FF0000, // r0.a
 		0xA0FF0007, // c7.a
+		0x81FF0000, // -r0.a
 		0x0000FFFF, // end
 	};
 	// Alpha shader snippet for ps_1_4
 	static inline const uint32_t Snippet_ps14[] = {
 		0xFFFF0104,
-		0x00000005,
+		0x00000050, // cnd
 		0x80080004, // r4.a
 		0x80FF0004, // r4.a
-		0xA0FF0007,
+		0xA0FF0007, // c7.a
+		0x81FF0004, // -r4.a
 		0x0000FFFF,
 	};
 
@@ -369,12 +910,9 @@ class RestoreSkyGlow : public Hook
 	// (2b) The console uses one reference for every HDR draw, s_HdrState[4], left
 	// at 1 by SetHDRPostProcessCombiner, which is what the immediates above now
 	// hold. One value serves because its alpha op is a MUX: alpha comes out as the
-	// material's exposure or as 0, so 1 always cuts at half texture alpha.
-	//
-	// The mul standing in for that MUX writes tex_alpha * exposure, a ramp, so 1
-	// would cut at almost nothing and every soft alpha edge would draw the fringe
-	// it used to clip. Half the exposure puts the cut back where the MUX had it,
-	// so a draw carrying the op has its reference set per draw instead.
+	// material's exposure or as 0, so 1 always cuts at half texture alpha. A draw
+	// carrying the op has its reference set to half its exposure per draw, which
+	// cuts in the same place.
 	static constexpr int PsSetPixelShader_Addr = 0xAF80;
 	static constexpr int HdrState_Addr = 0x49BC04;
 	static constexpr int ReqPresetPs_Addr = 0x49BC20;
@@ -434,12 +972,7 @@ class RestoreSkyGlow : public Hook
 		return false;
 	}
 
-	// The exposure varies per material, so the reference has to follow it rather
-	// than sit at a constant. The console alpha op was a MUX, (r0.a >= 0.5) ?
-	// exposure : 0, which cut at half alpha whatever the reference was, since
-	// everything below the threshold came out at zero. The mul that stands in for
-	// it writes tex_alpha * exposure, a ramp rather than a step, so the cut lands
-	// wherever reference over exposure falls instead.
+	// The exposure varies per material, captured here for the per draw reference.
 	inline static uint32_t MaterialExposure = 1;
 
 	inline static SafetyHookMid Exposure_hook = {};
