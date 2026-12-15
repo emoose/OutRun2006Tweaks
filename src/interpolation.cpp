@@ -64,6 +64,16 @@ static void LerpVec(D3DVECTOR& out, const D3DVECTOR& a, const D3DVECTOR& b, floa
 static std::vector<EVWORK_CAR*> InterpCars;
 static bool InterpCollecting = false;
 
+// Advanced at the top of each tick. Lets per-object state tell which tick it
+// was last refreshed in.
+static uint32_t InterpTickCounter = 0;
+
+// A car or camera that moves further than this in one tick has been placed
+// somewhere new rather than driven there (race start, camera cut, traffic
+// recycled ahead of the player), so it is drawn at its tick position instead
+// of part way along the jump.
+static constexpr float TeleportDistance = 10.0f;
+
 // In-car characters whose base matrix was baked from the car this tick.
 struct CharEntry { EVWORK_CAR* car; void* rob; int index; };
 static std::vector<CharEntry> InterpChars;
@@ -88,7 +98,12 @@ static std::vector<CharEntry> InterpChars;
 // then doesn't matter, because we overwrite it again next frame.
 static constexpr int OsoDynMaxTracked = 64;
 
-struct OsoDynEntry { EvWorkOsoDynamics* obj; D3DMATRIX prev; };
+struct OsoDynEntry
+{
+	EvWorkOsoDynamics* obj;
+	uint32_t lastCtrl;  // tick OsoDynamics_Ctrl last ran for this object
+	D3DMATRIX prev;
+};
 static OsoDynEntry OsoDynPrev[OsoDynMaxTracked]{};
 static int OsoDynPrevCount = 0;
 
@@ -115,14 +130,30 @@ static void OsoDynCtrl_dest(SafetyHookContext& ctx)
 	OsoDynEntry* e = OsoDynFind(obj);
 	if (!e)
 	{
-		if (OsoDynPrevCount >= OsoDynMaxTracked)
-			return;
-		e = &OsoDynPrev[OsoDynPrevCount++];
+		if (OsoDynPrevCount < OsoDynMaxTracked)
+		{
+			e = &OsoDynPrev[OsoDynPrevCount++];
+		}
+		else
+		{
+			// Entries are never retired when an object goes away, so take over the
+			// one whose Ctrl has gone longest without running. All of them running
+			// this tick means the table is genuinely full.
+			e = &OsoDynPrev[0];
+			for (int i = 1; i < OsoDynPrevCount; i++)
+				if (uint32_t(InterpTickCounter - OsoDynPrev[i].lastCtrl) >
+					uint32_t(InterpTickCounter - e->lastCtrl))
+					e = &OsoDynPrev[i];
+
+			if (e->lastCtrl == InterpTickCounter)
+				return;
+		}
 		e->obj = obj;
 	}
 
 	// d3dmatrix_0 still holds last tick's final state at this point.
 	e->prev = obj->d3dmatrix_0;
+	e->lastCtrl = InterpTickCounter;
 }
 
 static SafetyHookMid OsoDynDisp_hook = {};
@@ -152,8 +183,6 @@ static void OsoDynDisp_dest(SafetyHookContext& ctx)
 // 0x4A8B49), and esi holds the object at both. Because the struct is only
 // modified across that one call, no tick code can ever observe an
 // interpolated value - unlike field_D28, this cannot leak into gameplay.
-static uint32_t InterpTickCounter = 0;
-
 static constexpr int OsoCommonMaxTracked = 128;
 struct OsoCommonEntry
 {
@@ -217,10 +246,13 @@ static void OsoCommonDisp_dest(SafetyHookContext& ctx)
 	}
 
 	// Our hook is past this Disp's early-return, so a hidden object stops
-	// updating here entirely. If we missed more than one tick, whatever is
-	// in prev/cur is stale - lerping from it would fling the object in from
-	// wherever it was last drawn. Restart cleanly instead.
-	const bool stale = uint32_t(InterpTickCounter - e->lastSeen) > 1;
+	// updating here entirely. After a few unseen ticks whatever is in prev/cur
+	// is stale, and lerping from it would fling the object in from wherever it
+	// was last drawn, so restart cleanly instead. A frame that runs two ticks
+	// leaves a two-tick gap without the object ever being hidden, which has to
+	// stay below this.
+	constexpr uint32_t OsoCommonStaleTicks = 4;
+	const bool stale = uint32_t(InterpTickCounter - e->lastSeen) > OsoCommonStaleTicks;
 	e->lastSeen = InterpTickCounter;
 
 	if (stale)
@@ -238,7 +270,7 @@ static void OsoCommonDisp_dest(SafetyHookContext& ctx)
 		e->tick = InterpTickCounter;
 	}
 
-	const float a = *Game::g_InterpAlpha;
+	const float a = Game::GetInterpAlpha();
 
 	memcpy(OsoCommonSaved, &obj->matrix_0, sizeof(OsoCommonSaved));
 	OsoCommonPending = obj;
@@ -290,57 +322,38 @@ static void CalcCharMatrix_dest(SafetyHookContext& ctx)
 	InterpChars.push_back({ car, rob, index });
 }
 
-// --- camera prev-state ---
+// --- Camera ---
 //
-// sub_482F20 (reached via CalcCameraMatrix) interpolates the camera the
-// same way CalcDispMatrix interpolates cars, but it keeps its prev-state
-// inside the camera struct at +0x384..+0x3B4 and rewrites it to the
-// current values at the end of every call:
+// sub_482F20 (reached via CalcCameraMatrix) builds the view matrix by lerping
+// from a prev-state kept inside the camera at +0x384..+0x3B4 to cam_pos_F8 /
+// cam_ang_128, and overwrites that prev-state with the current values on the
+// way out. The tick's own call has therefore always consumed it, and calling
+// CalcCameraMatrix again per rendered frame would lerp the current values onto
+// themselves, leaving the camera at its tick position while the cars move.
 //
-//   if (cam_pos - prev > 10.0) prev = cur;      // teleport guard only
-//   ang = lerp(prev_ang_384,  cam_ang_128, alpha)
-//   pos = lerp(prev_pos_390,  cam_pos_F8,  alpha)
-//   ...build view matrix into camera+0x140...
-//   prev_ang_384 = cam_ang_128;  prev_pos_390 = cam_pos_F8;   // <-- writeback
-//
-// So the tick's own call already consumed the prev-state and replaced it
-// with the current state. Calling CalcCameraMatrix a second time for our
-// interpolation pass then lerps cur->cur, which is the identity no matter
-// what alpha is - the camera stays pinned to the tick position while the
-// cars interpolate. That relative mismatch reads as a doubled car:
-// the car oscillates on screen by half a tick of movement every frame even
-// though its world-space motion is perfectly smooth.
-//
-// Fix: snapshot the cache at the top of each tick (so it holds the
-// state from BEFORE the final tick ran), then restore it before our
-// replay so sub_482F20 sees a genuine prev->cur pair.
-// Rather than rely on sub_482F20's internal prev-state (which it rewrites on
-// the way out of every call, so a second call can only ever see prev==cur),
-// keep our own copy of the camera's inputs and drive them directly.
-// Camera interpolation drives cam_pos_F8 / look_pos_104 / cam_ang_128
-// ourselves and forces sub_482F20's own lerp to the identity, rather than
-// restoring its internal prev-state and letting it interpolate.
+// So the camera's inputs (cam_pos_F8, look_pos_104, cam_ang_128) are recorded
+// before each tick, lerped here, written in, and CalcCameraMatrix is called
+// with alpha forced to 1.0 so its own lerp lands exactly on them.
 
 static D3DVECTOR CameraPrevPos{};
 static D3DVECTOR CameraPrevLook{};
 static D3DVECTOR CameraPrevAng{};
 static bool CameraPrevValid = false;
 
-// Last used values for the camera (only updated on frames that also draw cars)
-// Opening the pause menu stops the game drawing cars, so nothing re-registers
-// them and InterpCars comes back empty.
-// Each car's matrix_B0 then keeps whatever the last replay left in it, part way 
-// between two ticks, while the camera's own prev value collapses onto its current 
-// position and sends it the rest of the way to the tick position. 
-// The camera is the frame of reference, so the car would appear to slide backwards 
-// by the difference when paused.
+// Camera values of the last frame drawn while the game was running.
+//
+// The pause menu stops every event's Ctrl, cars and camera alike. The cars are
+// replayed at the alpha the last frame used, while the camera's recorded prev
+// collapses onto its current value on the next tick and would send it the rest
+// of the way to its tick position. The camera is the frame of reference, so the
+// cars would appear to slide backwards by the difference.
 static D3DVECTOR CameraHeldPos{};
 static D3DVECTOR CameraHeldLook{};
 static D3DVECTOR CameraHeldAng{};
 static bool CameraHeldValid = false;
 
-// Alpha the last replayed frame used, reused while no cars are being drawn so
-// that everything reading it lands back on that same frame.
+// Alpha the last frame used, reused while the game is frozen so that everything
+// reading it lands back on that same frame.
 static float HeldAlpha = 1.0f;
 static bool HeldAlphaValid = false;
 
@@ -563,10 +576,38 @@ static void RebakeHeartWorld()
 // that span to line up with it.
 static constexpr int CarEventFirst = 8;  // the player; the other cars follow
 static constexpr int CarEventCount = 24; // OcTireSmokeReq walks events 9..31
+static constexpr int EventCount = 0x19A; // EventControl's walk; also the "unused" id
+
+static bool CarJumped(const EVWORK_CAR* car)
+{
+	const float dx = car->position_14.x - car->disp_prev_pos_16C.x;
+	const float dy = car->position_14.y - car->disp_prev_pos_16C.y;
+	const float dz = car->position_14.z - car->disp_prev_pos_16C.z;
+	return dx * dx + dy * dy + dz * dz > TeleportDistance * TeleportDistance;
+}
+
+// Alpha the car is actually drawn with: cars that are not replayed stay at
+// their tick position.
+static float CarDrawAlpha(const EVWORK_CAR* car, float alpha)
+{
+	return (!Debug.doCars || CarJumped(car)) ? 1.0f : alpha;
+}
+
+// Tests the event table rather than the car, so it is safe on a pointer whose
+// event has since closed.
+static bool CarStillOpen(const EVWORK_CAR* car)
+{
+	for (int id = 0; id < EventCount; id++)
+	{
+		if ((Game::g_EventIsOpenFlag[id] & 3) == 2 && Game::event(id)->data<EVWORK_CAR>() == car)
+			return true;
+	}
+	return false;
+}
 
 static D3DVECTOR CarDrawLag(int eventId, float alpha)
 {
-	if (!Debug.doCars || eventId < CarEventFirst || eventId >= CarEventFirst + CarEventCount)
+	if (eventId < CarEventFirst || eventId >= CarEventFirst + CarEventCount)
 		return {};
 	if ((Game::g_EventIsOpenFlag[eventId] & 3) != 2)
 		return {};
@@ -575,7 +616,7 @@ static D3DVECTOR CarDrawLag(int eventId, float alpha)
 	if (!car)
 		return {};
 
-	const float back = 1.0f - alpha;
+	const float back = 1.0f - CarDrawAlpha(car, alpha);
 	return D3DVECTOR{
 		(car->position_14.x - car->disp_prev_pos_16C.x) * back,
 		(car->position_14.y - car->disp_prev_pos_16C.y) * back,
@@ -600,20 +641,33 @@ static D3DVECTOR CarDrawLag(int eventId, float alpha)
 // tyre. Tyre smoke from every car shares one source, so each birth is tagged
 // with the car that requested it.
 //
+// Particles drawn by particle_draw_quad also grow and fade once per tick (tyre
+// smoke adds to its size and rewrites its corner alphas from its remaining
+// life), so their size and colours are lerped across the tick too.
+//
 // Unwound before the next tick: the controllers read pos back for their
-// ground-plane test and their distance cull.
+// ground-plane test and their distance cull, and size and alpha are
+// read-modify-write.
 
 // particle_draw_quad clamps its own walk to this, so no source can exceed it.
 static constexpr int NLPartMaxParticles = 512;
 
 struct ParticleSlot
 {
-	D3DVECTOR prevPos;      // before the last tick
-	D3DVECTOR realPos;      // tick position, held while the drawn one is live
+	// Before the last tick, and the tick values held while the drawn ones are
+	// live. Size and colours are only kept for particle_draw_quad sources.
+	D3DVECTOR prevPos;
+	D3DVECTOR realPos;
+	float prevSize;
+	float realSize;
+	uint32_t prevColor[4];
+	uint32_t realColor[4];
+
 	uint32_t bornTick;      // InterpTickCounter of the tick that spawned it
 	uint8_t owner;          // event of the car it was emitted for
 	bool prevLive;
 	bool overridden;
+	bool quadOverridden;
 };
 static ParticleSlot ParticleSlots[NLPartSourceCount][NLPartMaxParticles]{};
 
@@ -635,6 +689,24 @@ static int ParticleSlotCount(const NLPartSource& src)
 static NLPartParticle* ParticleAt(const NLPartSource& src, int i)
 {
 	return reinterpret_cast<NLPartParticle*>(src.particles + size_t(src.particleStride) * size_t(i));
+}
+
+static bool ParticleSourceIsQuad(const NLPartSource& src)
+{
+	return (src.flags & 7) == NLPartDrawQuad && src.particleStride >= int(sizeof(NLPartQuad));
+}
+
+static uint32_t LerpColor(uint32_t a, uint32_t b, float t)
+{
+	uint32_t out = 0;
+	for (int shift = 0; shift < 32; shift += 8)
+	{
+		const float ca = float((a >> shift) & 0xFF);
+		const float cb = float((b >> shift) & 0xFF);
+		const int c = std::clamp(int(LerpF(ca, cb, t) + 0.5f), 0, 255);
+		out |= uint32_t(c) << shift;
+	}
+	return out;
 }
 
 // nlParticleGetWork treats a null controller as a free slot and the draw tests
@@ -687,6 +759,7 @@ static void CaptureParticlePrev()
 	{
 		const NLPartSource& src = Game::nl_part_src[s];
 		const int count = src.flags < 0 ? ParticleSlotCount(src) : 0;
+		const bool quad = ParticleSourceIsQuad(src);
 		ParticlePrevBuffer[s] = src.particles;
 
 		for (int i = 0; i < NLPartMaxParticles; i++)
@@ -699,6 +772,13 @@ static void CaptureParticlePrev()
 			const NLPartParticle* particle = ParticleAt(src, i);
 			slot.prevLive = ParticleLive(particle);
 			slot.prevPos = particle->pos;
+
+			if (quad)
+			{
+				const auto* q = reinterpret_cast<const NLPartQuad*>(particle);
+				slot.prevSize = q->size;
+				memcpy(slot.prevColor, q->color, sizeof(slot.prevColor));
+			}
 		}
 	}
 }
@@ -720,8 +800,19 @@ static void RestoreParticles()
 				continue;
 
 			if (i < count)
-				ParticleAt(src, i)->pos = slot.realPos;
+			{
+				NLPartParticle* particle = ParticleAt(src, i);
+				particle->pos = slot.realPos;
+
+				if (slot.quadOverridden)
+				{
+					auto* q = reinterpret_cast<NLPartQuad*>(particle);
+					q->size = slot.realSize;
+					memcpy(q->color, slot.realColor, sizeof(slot.realColor));
+				}
+			}
 			slot.overridden = false;
+			slot.quadOverridden = false;
 		}
 	}
 
@@ -755,6 +846,7 @@ static void InterpolateParticles(float alpha)
 
 			sourcesSeen++;
 			const bool prevValid = ParticlePrevBuffer[s] == src.particles;
+			const bool quad = ParticleSourceIsQuad(src);
 
 			for (int i = 0; i < count; i++)
 			{
@@ -775,6 +867,18 @@ static void InterpolateParticles(float alpha)
 				{
 					LerpVec(drawn, slot.prevPos, particle->pos, alpha);
 					lerped++;
+
+					if (quad)
+					{
+						auto* q = reinterpret_cast<NLPartQuad*>(particle);
+						slot.realSize = q->size;
+						memcpy(slot.realColor, q->color, sizeof(slot.realColor));
+						slot.quadOverridden = true;
+
+						q->size = LerpF(slot.prevSize, slot.realSize, alpha);
+						for (int c = 0; c < 4; c++)
+							q->color[c] = LerpColor(slot.prevColor[c], slot.realColor[c], alpha);
+					}
 				}
 				else
 				{
@@ -896,39 +1000,46 @@ static void InterpolateTireMarks(float alpha)
 
 // --- Heart Attack mission sprites (hit the ghosts etc) ---
 //
-// The sprites a Heart Attack mission draws over a car are queued by
-// sprani_play_ae_auth_3dpos_pers from that car's position_14 - our 
-// interpolation only applies to matrix_B0, so we'll hook the code to switch it 
-// to get position from there instead.
+// The sprites a Heart Attack mission draws over a car are projected by
+// sprani_play_ae_auth_3dpos_pers from that car's position_14, which is the tick
+// position. Each hook hands it the position the car is drawn at instead, the
+// same lerp CalcDispMatrix makes for the car's translation. The point is
+// projected straight away, so one scratch vector per hook is enough.
 //
-// It also needs no check against FramerateInterpolation: without it the alpha
-// stays 1.0, CalcDispMatrix leaves matrix_B0's translation equal to
-// position_14, and this substitutes a value identical to the original.
-static inline uintptr_t MissionSpriteDispPos(uintptr_t esi)
+// No check against FramerateInterpolation is needed: at an alpha of 1.0 the
+// game's own position_14 is passed through untouched.
+static uintptr_t MissionSpriteDispPos(uintptr_t esi, D3DVECTOR& scratch)
 {
 	auto* car = reinterpret_cast<EVWORK_CAR*>(esi);
-	return reinterpret_cast<uintptr_t>(&car->matrix_B0._41);
+	const float alpha = CarDrawAlpha(car, Game::GetInterpAlpha());
+	if (alpha >= 1.0f)
+		return reinterpret_cast<uintptr_t>(&car->position_14);
+
+	LerpVec(scratch, car->disp_prev_pos_16C, car->position_14, alpha);
+	return reinterpret_cast<uintptr_t>(&scratch);
 }
 
 static SafetyHookMid HeartDispBumpPos_hook = {};
 static void HeartDispBumpPos_dest(SafetyHookContext& ctx)
 {
-	ctx.ecx = MissionSpriteDispPos(ctx.esi);
+	static D3DVECTOR scratch;
+	ctx.ecx = MissionSpriteDispPos(ctx.esi, scratch);
 }
 
 static SafetyHookMid SumoHeartBumpPos_hook = {};
 static void SumoHeartBumpPos_dest(SafetyHookContext& ctx)
 {
-	ctx.eax = MissionSpriteDispPos(ctx.esi);
+	static D3DVECTOR scratch;
+	ctx.eax = MissionSpriteDispPos(ctx.esi, scratch);
 }
 
 // This one copies through the register into a stack vector and then raises y
-// for the marker's bob, so it picks up the interpolated position and keeps the
-// animation on top of it.
+// for the marker's bob, so the bob stays on top of the drawn position.
 static SafetyHookMid SumoHeartMarkerPos_hook = {};
 static void SumoHeartMarkerPos_dest(SafetyHookContext& ctx)
 {
-	ctx.edx = MissionSpriteDispPos(ctx.esi);
+	static D3DVECTOR scratch;
+	ctx.edx = MissionSpriteDispPos(ctx.esi, scratch);
 }
 
 // The true (tick) values, saved while the interpolated ones are live.
@@ -940,16 +1051,37 @@ static bool CameraOverridden = false;
 // Put the real values back. Must happen before the next tick runs:
 // CalcEyeLookPos reads cam_pos_F8 back as an input (it clamps against its
 // own previous value), so leaving interpolated data in place would feed
-// back into the camera's smoothing and drift.
+// back into the camera's smoothing and drift. With no camera left the
+// override is dropped, so it can never be written into the next one.
 static void RestoreCameraReal(EvWorkCamera* cam)
 {
 	if (!CameraOverridden)
 		return;
 
-	cam->cam_pos_F8 = CameraRealPos;
-	cam->look_pos_104 = CameraRealLook;
-	cam->cam_ang_128 = CameraRealAng;
+	if (cam)
+	{
+		cam->cam_pos_F8 = CameraRealPos;
+		cam->look_pos_104 = CameraRealLook;
+		cam->cam_ang_128 = CameraRealAng;
+	}
 	CameraOverridden = false;
+}
+
+// Whether the camera's last tick changed any of the values it is interpolated
+// on. The pause menu stops the camera's Ctrl along with everything else.
+static bool CameraMovedLastTick()
+{
+	EvWorkCamera* cam = Game::camera();
+	if (!cam || !CameraPrevValid)
+		return false;
+
+	const D3DVECTOR& pos = CameraOverridden ? CameraRealPos : cam->cam_pos_F8;
+	const D3DVECTOR& look = CameraOverridden ? CameraRealLook : cam->look_pos_104;
+	const D3DVECTOR& ang = CameraOverridden ? CameraRealAng : cam->cam_ang_128;
+
+	return memcmp(&pos, &CameraPrevPos, sizeof(pos)) != 0
+		|| memcmp(&look, &CameraPrevLook, sizeof(look)) != 0
+		|| memcmp(&ang, &CameraPrevAng, sizeof(ang)) != 0;
 }
 
 static void CaptureCameraPrev(EvWorkCamera* cam)
@@ -958,6 +1090,24 @@ static void CaptureCameraPrev(EvWorkCamera* cam)
 	CameraPrevLook = cam->look_pos_104;
 	CameraPrevAng = cam->cam_ang_128;
 	CameraPrevValid = true;
+}
+
+// Cars replayed by the most recent frame that had any. While the game is frozen
+// no car runs its Ctrl, so InterpCars comes back empty, but the matrices still
+// have to be rebuilt each frame because Reset put the tick values back.
+static std::vector<EVWORK_CAR*> ReplayCars;
+
+// Each replayed car's tick matrix_B0, put back before the next tick. ModeControl
+// runs ahead of every event, and events in lower slots run ahead of the cars,
+// so either would otherwise read the previous frame's drawn matrix.
+struct CarMatrixEntry { EVWORK_CAR* car; D3DMATRIX real; };
+static std::vector<CarMatrixEntry> CarMatrixReal;
+
+static void RestoreCarMatrices()
+{
+	for (const CarMatrixEntry& e : CarMatrixReal)
+		e.car->matrix_B0 = e.real;
+	CarMatrixReal.clear();
 }
 
 static SafetyHookInline CalcDispMatrix_hook = {};
@@ -1002,6 +1152,7 @@ void AfterTicks(double qpcFreqMs)
 		CameraPrevValid = false;
 		CameraHeldValid = false;
 		HeldAlphaValid = false;
+		ReplayCars.clear();
 		OsoDynPrevCount = 0; // object pointers do not survive a mode change
 		OsoCommonCount = 0;
 		OsoCommonPending = nullptr;
@@ -1030,14 +1181,14 @@ void AfterTicks(double qpcFreqMs)
 	if (Settings::FramerateInterpolationDebugAlpha >= 0.0f)
 		alpha = std::clamp(Settings::FramerateInterpolationDebugAlpha.get(), 0.0f, 1.0f);
 
-	// An empty car list means the game has stopped drawing cars (which the pause
-	// menu does), so nothing is advancing and the last replay is still what is on
-	// screen.
-	// Objects whose prev-state the game also stopped refreshing keep a
-	// stale one, and lerping that against a frozen current with a fresh alpha
-	// every frame will cause them to jitter between positions. Reuse the alpha of the last
-	// replayed frame to keep everything reproducing that frame instead.
-	if (InterpCars.empty() && HeldAlphaValid)
+	// No car running its Ctrl and a camera that did not move means the game is
+	// frozen, as it is under the pause menu, and the last frame is still what
+	// should be on screen. Objects whose prev-state the game also stopped
+	// refreshing keep a stale one, and lerping that against a frozen current with
+	// a fresh alpha every frame would make them jitter. Reusing the last frame's
+	// alpha keeps everything reproducing that frame instead.
+	const bool frozen = InterpCars.empty() && !CameraMovedLastTick();
+	if (frozen && HeldAlphaValid)
 	{
 		alpha = HeldAlpha;
 	}
@@ -1061,9 +1212,26 @@ void AfterTicks(double qpcFreqMs)
 	Debug.carsReplayed = 0;
 #endif
 
-	for (EVWORK_CAR* car : InterpCars)
+	if (!InterpCars.empty())
 	{
-		if (!car || !Debug.doCars)
+		ReplayCars = InterpCars;
+	}
+	else if (frozen)
+	{
+		ReplayCars.erase(std::remove_if(ReplayCars.begin(), ReplayCars.end(),
+			[](EVWORK_CAR* car) { return !CarStillOpen(car); }), ReplayCars.end());
+	}
+	else
+	{
+		ReplayCars.clear();
+	}
+
+	// A frame without a tick still holds the drawn matrices from the last one.
+	RestoreCarMatrices();
+
+	for (EVWORK_CAR* car : ReplayCars)
+	{
+		if (!car || !Debug.doCars || CarJumped(car))
 			continue;
 
 #ifdef _DEBUG
@@ -1078,6 +1246,7 @@ void AfterTicks(double qpcFreqMs)
 		// next tick's collision and force maths to consume, which can shove
 		// a car around. Keep the tick's value.
 		const D3DVECTOR realD28 = car->field_D28;
+		CarMatrixReal.push_back({ car, car->matrix_B0 });
 
 		Game::CalcDispMatrix(car);
 
@@ -1100,8 +1269,11 @@ void AfterTicks(double qpcFreqMs)
 	InterpolateParticles(effectiveAlpha);
 	InterpolateTireMarks(effectiveAlpha);
 
-	// Stage load-in scale.
-	if (Debug.doStageScale && StageScalePrevValid && !StageScaleOverridden)
+	// Stage load-in scale. Only the rise is continuous: CalcStageDispScale
+	// drops straight from 1.0 to 0.0 when the next stage comes into range, and
+	// LoadNextStage / Area_Init reset it to 0.0.
+	RestoreStageScale();
+	if (Debug.doStageScale && StageScalePrevValid && *Game::stage_disp_scale > StageScalePrev)
 	{
 		StageScaleReal = *Game::stage_disp_scale;
 		*Game::stage_disp_scale = LerpF(StageScalePrev, StageScaleReal, effectiveAlpha);
@@ -1165,22 +1337,19 @@ void AfterTicks(double qpcFreqMs)
 			// for this frame without affecting anything else.
 			float camAlpha = effectiveAlpha;
 
-			// Teleport guard. sub_482F20 has its own (>10.0 since the last
-			// call) but we force its lerp to the identity below, so it never
-			// gets a chance to fire. Race starts and camera-mode changes
-			// (Camera_Ctrl_SingleStart / VsStart) cut the camera hard; at
-			// ~0.35 units per tick while driving, 10.0 is ~28 ticks of
-			// travel, so this only trips on a genuine cut.
+			// sub_482F20 has a teleport guard of its own, but its lerp is forced
+			// to the identity below so it never fires. Race starts and
+			// camera-mode changes (Camera_Ctrl_SingleStart / VsStart) cut the
+			// camera hard.
 			const float dz = CameraRealPos.z - CameraPrevPos.z;
 			const float dy = CameraRealPos.y - CameraPrevPos.y;
 			const float dx = CameraRealPos.x - CameraPrevPos.x;
-			if ((dx * dx + dy * dy + dz * dz) > (10.0f * 10.0f))
+			if ((dx * dx + dy * dy + dz * dz) > TeleportDistance * TeleportDistance)
 				camAlpha = 1.0f;
 
-			// Only advance when there are cars to match. An empty list means the
-			// game stopped drawing them, so their matrices still hold the last
-			// replay and the camera has to stay with it.
-			if (!InterpCars.empty() || !CameraHeldValid)
+			// While frozen the cars reproduce the last frame, so the camera has to
+			// as well.
+			if (!frozen || !CameraHeldValid)
 			{
 				LerpVec(CameraHeldPos, CameraPrevPos, CameraRealPos, camAlpha);
 				LerpVec(CameraHeldLook, CameraPrevLook, CameraRealLook, camAlpha);
@@ -1292,9 +1461,8 @@ void Reset()
 	// runs rather than only how it looks.
 	*Game::g_InterpAlpha = 1.0f;
 
-	if (EvWorkCamera* cam = Game::camera())
-		RestoreCameraReal(cam);
-
+	RestoreCameraReal(Game::camera());
+	RestoreCarMatrices();
 	RestoreHeartWorld();
 	RestoreConnections();
 	RestoreParticles();
@@ -1385,15 +1553,16 @@ bool Apply()
 	if (!TireMarkSet_hook)
 		return false;
 
-	// Heart Attack mission markers: hand the sprite the car's drawn position
-	// rather than its tick position.
-	HeartDispBumpPos_hook = safetyhook::create_mid(Module::exe_ptr(0x5D256), HeartDispBumpPos_dest);
-	SumoHeartBumpPos_hook = safetyhook::create_mid(Module::exe_ptr(0x110B36), SumoHeartBumpPos_dest);
-	SumoHeartMarkerPos_hook = safetyhook::create_mid(Module::exe_ptr(0x10FC25), SumoHeartMarkerPos_dest);
+	// Heart Attack mission markers: hand the sprite the car's drawn position.
+	HeartDispBumpPos_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::HeartDispBump_SpritePos), HeartDispBumpPos_dest);
+	SumoHeartBumpPos_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::SumoHeartBump_SpritePos), SumoHeartBumpPos_dest);
+	SumoHeartMarkerPos_hook = safetyhook::create_mid(Module::exe_ptr(GameAddr::SumoHeartMarker_SpritePos), SumoHeartMarkerPos_dest);
 	if (!HeartDispBumpPos_hook || !SumoHeartBumpPos_hook || !SumoHeartMarkerPos_hook)
 		return false;
 
 	InterpCars.reserve(32);
+	ReplayCars.reserve(32);
+	CarMatrixReal.reserve(32);
 	InterpChars.reserve(8);
 	return true;
 }

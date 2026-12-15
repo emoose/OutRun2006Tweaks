@@ -1404,6 +1404,18 @@ static_assert(sizeof(NLPartSource) == 0x84);
 // ParticleEfc_Ctrl walks this many sources.
 static constexpr int NLPartSourceCount = 11;
 
+// A source's flags & 7 picks its draw function from DrawOnlyTable; this one is
+// particle_draw_quad, which also reads the fields of NLPartQuad.
+static constexpr int NLPartDrawQuad = 3;
+
+typedef struct TNLPartQuad
+{
+	NLPartParticle base;
+	float size;                     // 0x20 - scaled by the source's SizeX
+	uint32_t color[4];              // 0x24 - one per corner, fade in the alpha byte
+} NLPartQuad;
+static_assert(sizeof(NLPartQuad) == 0x34);
+
 // Tyre mark vertex, drawn by tire_mark_disp as XYZ | DIFFUSE | TEX1.
 typedef struct TTireMarkVertex
 {

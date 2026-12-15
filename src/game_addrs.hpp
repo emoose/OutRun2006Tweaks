@@ -49,6 +49,11 @@ namespace GameAddr
 	constexpr int OcTireSmokeReq_Sub = 0x1CED0;      // __usercall, car_tire_info entry in eax
 	constexpr int EFPTL_InitParticleCallBackOcKemu = 0x1D270;
 	constexpr int tire_mark_set_quere = 0x862C0;     // (const TireMarkVertex* quad, int queue)
+	// Heart Attack sprites drawn over a car: each site holds the address of the
+	// car's position_14 in a register, for sprani_play_ae_auth_3dpos_pers.
+	constexpr int HeartDispBump_SpritePos = 0x5D256;     // push ecx, in HeartDisp_bump
+	constexpr int SumoHeartBump_SpritePos = 0x110B36;    // push eax, in sub_510A10
+	constexpr int SumoHeartMarker_SpritePos = 0x10FC25;  // mov eax, [edx], in sub_50FB00
 
 	// Joining a host, and the LAN / online server lists the join paths pick it from
 	constexpr int Network_RecvFrom = 0x91A90;
