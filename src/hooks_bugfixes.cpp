@@ -1,12 +1,6 @@
-#include <Windows.h>
-#include <algorithm>
-#include <cmath>
+#include "pch.hpp"
+
 #include <span>
-#include <unordered_map>
-#include <vector>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
 
 namespace Settings
 {

@@ -1,13 +1,9 @@
-#include <windows.h>
+#include "pch.hpp"
+
 #include <shellapi.h>
 #include <json/json.h>
-#include <algorithm>
-#include <string>
-#include "plugin.hpp"
-#include <spdlog/spdlog.h>
+
 #include "notifications.hpp"
-#include "overlay.hpp"
-#include "input_manager.hpp"
 #include "resource.h"
 
 uint64_t VersionToInteger(const std::string& version)

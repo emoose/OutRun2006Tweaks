@@ -1,11 +1,7 @@
-#include <Windows.h>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <imgui.h>
+#include "pch.hpp"
+
 #include <backends/imgui_impl_win32.h>
 #include <backends/imgui_impl_dx9.h>
-#include "overlay.hpp"
 
 namespace Settings
 {

@@ -1,16 +1,10 @@
-#include <Windows.h>
+#include "pch.hpp"
+
 #include <shellapi.h>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <random>
-#include <cmath>
-#include <cstring>
-#include <algorithm>
-#include "upnp.hpp"
 #include <WinSock2.h>
-#include <fstream>
 #include <wincrypt.h>
+
+#include "upnp.hpp"
 
 namespace Settings
 {

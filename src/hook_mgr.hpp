@@ -2,20 +2,11 @@
 
 #include <cstdint>
 #include <cstring>
-#include <functional>
-#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include <spdlog/spdlog.h>
-#include <spdlog/sinks/msvc_sink.h>
-#include <spdlog/sinks/basic_file_sink.h>
-
-#include <safetyhook.hpp>
-
 #include <MemoryMgr.h>
-#include <Patterns.h>
 
 // A byte patch that can be toggled back to default.
 class TogglePatch

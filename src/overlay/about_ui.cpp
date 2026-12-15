@@ -1,14 +1,9 @@
-#include <Windows.h>
+#include "pch.hpp"
+
 #include <shellapi.h>
-
-#include <algorithm>
 #include <ctime>
-#include <format>
-#include <string>
 
-#include <imgui.h>
 #include "resource.h"
-#include "overlay.hpp"
 
 class AboutWindow : public OverlayWindow
 {
@@ -83,7 +78,7 @@ public:
 		}
 
 		{
-			ScopedFontScale small(0.9f);
+			ScopedFontScale smaller(0.9f);
 			text_centred_dim("v" MODULE_VERSION_STR);
 		}
 

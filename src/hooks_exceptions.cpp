@@ -1,10 +1,7 @@
-#include <Windows.h>
-#include <filesystem>
+#include "pch.hpp"
+
 #include <exception.hpp>
 #include <miniz.h>
-
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
 
 // miniz unfortunately doesn't include wchar versions of its functions, but fortunately does allow passing FILE* to it
 mz_bool mz_zip_writer_add_file(mz_zip_archive* pZip, const char* pArchive_name, const wchar_t* pSrc_filename, const void* pComment, mz_uint16 comment_size, mz_uint level_and_flags)

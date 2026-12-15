@@ -1,19 +1,9 @@
-#include "settings.hpp"
+#include "pch.hpp"
 
-#include <Windows.h>
-#include <algorithm>
-#include <filesystem>
-#include <format>
-#include <optional>
 #include <stdexcept>
-
-#include <spdlog/spdlog.h>
-
-// ini.h names std::filesystem::path and std::runtime_error without including
-// the headers that define them, so it only compiles when they arrive first.
 #include <ini.h>
 
-extern void CDSwitcher_ReadIni(const std::filesystem::path& iniPath); // hooks_audio.cpp
+#include "settings.hpp"
 
 namespace Settings
 {

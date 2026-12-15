@@ -1,9 +1,6 @@
-#include <Windows.h>
+#include "pch.hpp"
 
-#include <imgui.h>
-#include "overlay.hpp"
 #include "notifications.hpp"
-#include <format>
 
 // Overlay tab: the overlay's own preferences. These live in a separate INI to
 // the mod's settings and aren't in the Setting<> registry, so they are laid out

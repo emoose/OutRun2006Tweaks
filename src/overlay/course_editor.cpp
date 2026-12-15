@@ -1,13 +1,6 @@
-#include <Windows.h>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <imgui.h>
+#include "pch.hpp"
+
 #include "notifications.hpp"
-#include <algorithm>
-#include <array>
-#include <random>
-#include "overlay.hpp"
 
 std::array<StageTable_mb, 0x40> CustomStageTable;
 int CustomStageTableCount = 0;

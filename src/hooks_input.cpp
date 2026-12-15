@@ -1,14 +1,8 @@
-#include <Windows.h>
+#include "pch.hpp"
+
 #include <winioctl.h>
 #include <hidsdi.h>
-
-#include <algorithm>
 #include <queue>
-
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include "input_manager.hpp"
 
 namespace Settings
 {

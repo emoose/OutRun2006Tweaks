@@ -2,29 +2,23 @@
 
 #include <SDL3/SDL.h>
 #include <algorithm>
-#include <unordered_map>
 #include <vector>
-#include <memory>
 #include <cmath>
 #include <filesystem>
 #include <mutex>
 #include <ostream>
 #include <string_view>
+#include <array>
+#include <optional>
+#include <istream>
+#include <string>
+#include <fstream>
 
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
 #include "overlay/overlay.hpp"
-
-#include <array>
-#include <optional>
-#include <istream>
 #include "input_names.hpp"
-
-#include "imgui.h"
-#include <format>
-#include <string>
-#include <fstream>
 
 // fixups for SDL3 sillyness
 #define SDL_GAMEPAD_BUTTON_A SDL_GAMEPAD_BUTTON_SOUTH

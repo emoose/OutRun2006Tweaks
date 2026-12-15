@@ -253,6 +253,7 @@ set(outrun2006tweaks_SOURCES
 	"src/overlay/server_notifications.cpp"
 	"src/overlay/settings_ui.cpp"
 	"src/overlay/update_check.cpp"
+	"src/pch.hpp"
 	"src/plugin.hpp"
 	"src/resource.h"
 	"src/settings.cpp"
@@ -321,6 +322,10 @@ target_link_options(outrun2006tweaks PUBLIC
 	"/OPT:ICF"
 )
 
+target_precompile_headers(outrun2006tweaks PUBLIC
+	"$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>"
+)
+
 set_target_properties(outrun2006tweaks PROPERTIES
 	OUTPUT_NAME
 		dinput8
@@ -338,4 +343,17 @@ set_target_properties(outrun2006tweaks PROPERTIES
 		"${CMAKE_BINARY_DIR}/lib/${CMKR_TARGET}"
 	ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO
 		"${CMAKE_BINARY_DIR}/lib/${CMKR_TARGET}"
+)
+
+set_source_files_properties(
+	src/Proxy.cpp
+	external/ModUtils/Patterns.cpp
+	external/imgui/backends/imgui_impl_win32.cpp
+	external/imgui/backends/imgui_impl_dx9.cpp
+	external/imgui/imgui.cpp
+	external/imgui/imgui_demo.cpp
+	external/imgui/imgui_draw.cpp
+	external/imgui/imgui_tables.cpp
+	external/imgui/imgui_widgets.cpp
+	PROPERTIES SKIP_PRECOMPILE_HEADERS ON
 )

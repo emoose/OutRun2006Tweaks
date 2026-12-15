@@ -1,10 +1,4 @@
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include "input_manager.hpp"
-#include <fstream>
-#include <algorithm>
-#include <random>
+#include "pch.hpp"
 
 namespace Settings
 {

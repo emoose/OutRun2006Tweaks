@@ -1,12 +1,12 @@
-#include <Windows.h>
+#include "pch.hpp"
+
 #include <winhttp.h>
 #pragma comment(lib, "winhttp.lib")
-#include <string>
 #include "resource.h"
 
 namespace Util {
 
-std::string HttpGetRequest(const std::string& host, const std::wstring& path, int portNum = 80)
+std::string HttpGetRequest(const std::string& host, const std::wstring& path, int portNum)
 {
 	HINTERNET hSession = WinHttpOpen(L"OutRun2006Tweaks/" MODULE_VERSION_STR,
 		WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,

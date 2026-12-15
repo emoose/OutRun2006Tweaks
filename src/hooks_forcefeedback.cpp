@@ -1,10 +1,4 @@
-#include <Windows.h>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-
-#include "Xinput.h"
-#include <algorithm>
+#include "pch.hpp"
 
 namespace Settings
 {
@@ -43,7 +37,6 @@ void SetVibration(int userId, float leftMotor, float rightMotor)
     vib.wLeftMotorSpeed = uint16_t(std::clamp(int(leftMotor * 65535.f), 0, 0xFFFF));
     vib.wRightMotorSpeed = uint16_t(std::clamp(int(rightMotor * 65535.f), 0, 0xFFFF));
 
-    void InputManager_SetVibration(WORD, WORD);
     InputManager_SetVibration(vib.wLeftMotorSpeed, vib.wRightMotorSpeed);
 
 	if (!Settings::UseNewInput)

@@ -1,11 +1,5 @@
-#include <Windows.h>
+#include "pch.hpp"
 
-#include <chrono>
-#include <string>
-
-#include "plugin.hpp"
-#include <imgui.h>
-#include "overlay.hpp"
 #include "upnp.hpp"
 
 // Overlay tab: whether the router is forwarding the netcode's ports, and where it thinks it is

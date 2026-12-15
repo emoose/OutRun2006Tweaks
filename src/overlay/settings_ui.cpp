@@ -1,12 +1,6 @@
-#include <Windows.h>
-#include <algorithm>
-#include <cctype>
-#include <string>
-#include <vector>
+#include "pch.hpp"
 
-#include "plugin.hpp"
-#include <imgui.h>
-#include "overlay.hpp"
+#include <cctype>
 
 // Settings tab: one control per registered setting, grouped into the INI
 // sections they belong to. 

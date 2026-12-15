@@ -1,8 +1,4 @@
-#include "input_manager.hpp"
-
-#include <algorithm>
-#include <cmath>
-#include <cstring>
+#include "pch.hpp"
 
 //
 // Binding editor.

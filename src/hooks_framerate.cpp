@@ -1,7 +1,5 @@
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include "overlay/overlay.hpp"
+#include "pch.hpp"
+
 #include "interpolation.hpp"
 
 // from timeapi.h, which we can't include since our proxy timeBeginPeriod etc funcs will conflict...
@@ -9,9 +7,6 @@ typedef struct timecaps_tag {
 	UINT    wPeriodMin;     /* minimum period supported  */
 	UINT    wPeriodMax;     /* maximum period supported  */
 } TIMECAPS;
-
-#include <d3d9.h>
-#include <algorithm>
 
 namespace Settings
 {
@@ -448,10 +443,7 @@ class ReplaceGameUpdateLoop : public Hook
 			// Runs whether or not the overlay is open: it owns the overlay toggle
 			// and the mod's other binds, and suppresses the game facing state
 			// itself while the overlay has focus.
-			{
-				void InputManager_Update();
-				InputManager_Update();
-			}
+			InputManager_Update();
 
 			if (!Overlay::IsActive)
 			{

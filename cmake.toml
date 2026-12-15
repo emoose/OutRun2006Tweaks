@@ -122,6 +122,24 @@ include-directories = ["shared/", "src/", "include/",
 ]
 compile-options = ["/GS-", "/bigobj", "/EHa", "/MP", "/utf-8"]
 link-options = ["/DEBUG", "/OPT:REF", "/OPT:ICF"]
+# C++ only, so miniz.c and xxhash.c compile without it; a generator expression needs the absolute path
+precompile-headers = ["$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp>"]
+# Built without it: Proxy.cpp declares the exports it forwards, which clash with the SDK headers' own declarations,
+# and imgui's sources define IMGUI_DEFINE_MATH_OPERATORS before including imgui.h
+cmake-after = """
+set_source_files_properties(
+	src/Proxy.cpp
+	external/ModUtils/Patterns.cpp
+	external/imgui/backends/imgui_impl_win32.cpp
+	external/imgui/backends/imgui_impl_dx9.cpp
+	external/imgui/imgui.cpp
+	external/imgui/imgui_demo.cpp
+	external/imgui/imgui_draw.cpp
+	external/imgui/imgui_tables.cpp
+	external/imgui/imgui_widgets.cpp
+	PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+)
+"""
 compile-features = ["cxx_std_20"]
 # WIN32_LEAN_AND_MEAN is defined empty to match the plain #define in miniz.c and Patterns.cpp, which a value of 1 would warn about
 compile-definitions = ["_SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING", "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", "DIRECTINPUT_VERSION=0x0800", "WIN32_LEAN_AND_MEAN=", "NOMINMAX"]

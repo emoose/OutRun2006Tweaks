@@ -1,10 +1,6 @@
-#include <Windows.h>
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <cstring>
-#include <mutex>
+#include "pch.hpp"
+
 #include <json/json.h>
-#include <set>
 #include "notifications.hpp"
 
 class ServerUpdater

@@ -1,4 +1,5 @@
-#include "hook_mgr.hpp"
+#include "pch.hpp"
+
 #include "upnp.hpp"
 
 #include <miniupnpc.h>
@@ -7,7 +8,6 @@
 
 #include <atomic>
 #include <cstdio>
-#include <mutex>
 #include <thread>
 
 namespace UPnP

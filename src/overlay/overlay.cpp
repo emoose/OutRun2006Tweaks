@@ -1,24 +1,13 @@
-#include <Windows.h>
+#include "pch.hpp"
+
 #include <shellapi.h>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <imgui.h>
 #include <imgui_internal.h>
+#include <ini.h>
+
 #include "notifications.hpp"
 #include "resource.h"
-#include "overlay.hpp"
-#include <algorithm>
-#include <cmath>
-#include <fstream>
-#include <format>
-#include <unordered_set>
-#include <vector>
-#include <ini.h>
-#include "input_manager.hpp"
 
 Notifications Notifications::instance;
-
 
 bool overlay_visible = false; // user wants overlay to show?
 

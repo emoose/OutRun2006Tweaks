@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "game.hpp"
 #include "settings.hpp"
 
 extern void DInput_RegisterNewDevices(); // hooks_input.cpp

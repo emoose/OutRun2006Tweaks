@@ -1,7 +1,7 @@
 #include <Windows.h>
-
 #include <cstdio>
 #include <cstdlib>
+
 #include "Proxy.hpp"
 
 // XAPOFX1_5.dll

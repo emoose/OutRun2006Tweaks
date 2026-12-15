@@ -1,4 +1,4 @@
-#include "input_manager.hpp"
+#include "pch.hpp"
 
 namespace Settings
 {
@@ -96,7 +96,6 @@ class NewInputHook : public Hook
 
 		return InputManager::instance.SwitchOn(switches);
 	}
-
 
 	inline static SafetyHookInline SwitchNow_hook = {};
 	static int SwitchNow_dest(uint32_t switches)

@@ -1,12 +1,6 @@
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include "interpolation.hpp"
+#include "pch.hpp"
 
-#include <vector>
-#include <algorithm>
-#include <cstring>
-#include <cmath>
+#include "interpolation.hpp"
 
 namespace Settings
 {

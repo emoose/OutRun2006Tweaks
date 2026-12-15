@@ -1,13 +1,7 @@
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <algorithm>
-#include <array>
+#include "pch.hpp"
+
 #include <bitset>
-#include <imgui.h>
 #include <ini.h>
-#include "overlay/overlay.hpp"
-#include "input_manager.hpp"
 
 namespace Settings
 {

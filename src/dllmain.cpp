@@ -1,11 +1,11 @@
-#include <Windows.h>
-#include <shellapi.h>
-#include <filesystem>
+#include "pch.hpp"
 
-#include "hook_mgr.hpp"
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/msvc_sink.h>
+
+#include <shellapi.h>
+
 #include "resource.h"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
 
 void InitExceptionHandler(); // hooks_exceptions.cpp
 

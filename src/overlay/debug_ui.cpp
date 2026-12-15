@@ -1,12 +1,6 @@
-#include <Windows.h>
+#include "pch.hpp"
 
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
 #include "interpolation.hpp"
-#include <cmath>
-#include <imgui.h>
-#include "overlay.hpp"
 
 // Debug tab: game state readout, the switches for the free-floating tool
 // windows, and whether each hook managed to apply.

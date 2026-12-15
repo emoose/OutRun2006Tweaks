@@ -1,18 +1,8 @@
-#include <Windows.h>
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <imgui.h>
-#include "input_manager.hpp"
-#include "overlay.hpp"
+#include "pch.hpp"
 
 #include <ixwebsocket/IXWebSocket.h>
-#include <deque>
-#include <sstream>
-#include <string>
-#include <chrono>
-
 #include <json/json.h>
+
 #include "resource.h"
 
 struct ChatMessage

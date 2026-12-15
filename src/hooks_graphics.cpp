@@ -1,12 +1,8 @@
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <array>
-#include <algorithm>
-#include <cmath>
-#include <set>
+#include "pch.hpp"
+
 #include <bit>
 #include <cstddef>
+
 #include "shaders/brightness_ramp_ps.h"
 
 namespace Settings
@@ -402,7 +398,6 @@ class RestoreSkyGlow : public Hook
 	// as blends. A hatched road verge is a cutout, so it writes no exposure and
 	// shows whatever is behind it, which against sky is the sky's own exposure.
 	static constexpr int MaterialKeepsAlpha_Addr = 0x8F56;
-
 
 	// ConstructPixelShaderProgram's output: the per entry alpha op keys, their
 	// second words, and the entry count in the low nibble of the last.

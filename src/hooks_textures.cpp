@@ -1,12 +1,7 @@
-#include "hook_mgr.hpp"
-#include "plugin.hpp"
-#include "game_addrs.hpp"
-#include <fstream>
+#include "pch.hpp"
+
 #include <xxhash.h>
-#include <d3d9.h>
 #include <ddraw.h>
-#include <unordered_set>
-#include <algorithm>
 
 namespace Settings
 {
@@ -852,7 +847,6 @@ class TextureReplacement : public Hook
 		if (!isComplete)
 			ctx.eax = 0;
 	}
-
 
 public:
 	std::string_view description() override
