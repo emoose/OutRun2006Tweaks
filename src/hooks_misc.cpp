@@ -10,25 +10,24 @@ namespace Settings
 {
 	Setting<bool> RestoreJPClarissa{ "Misc", "RestoreJPClarissa", false,
 		"Clarissa in O2SP arcade mode uses a different model in non-JP versions, this allows restoring the original JP model." };
-	Setting<std::string> DemonwareServerOverride{ "Misc", "DemonwareServerOverride", "clarissa.port0.org",
-		"Allows redirecting the Demonware master server to a custom server instead. This host should be hosting lobby/auth/STUN." };
-
 	Setting<int> EnableHollyCourse2{ "Misc", "EnableHollyCourse2", 3,
 		"Enables the second set of Holly missions (\"MIX 2 COURSE\") from the PSP version.",
 		{ "Disable", "Unlocked with Holly 1 missions", "Unlocked after reaching rank A on Holly 1",
 		  "Hidden until reaching rank A on Holly 1 (completion bonus!)" } };
 	Setting<bool> SkipIntroLogos{ "Misc", "SkipIntroLogos", false,
 		"Skips the beginning intro logos, saving a couple seconds from startup time. Can also be enabled via -SkipIntros launch parameter." };
+	Setting<bool> AllowCharacterSelection{ "Misc", "AllowCharacterSelection", false,
+		"(experimental) Allows character model to be changed on the Edit License screen.\nNew licenses start on a random character." };
+	Setting<bool> AllowMalePassengers{ "Misc", "AllowMalePassengers", false,
+		"(experimental) Lets guys ride along when a girl drives with AllowCharacterSelection.\nGuys borrow some of the girl passenger animations, with some swapped to be less gender-specific." };
+	Setting<bool> ShowOutRunMilesOnMenu{ "Misc", "ShowOutRunMilesOnMenu", true,
+		"Changes the \"Not Signed In\" text to also display number of OutRun miles." }; 
 	Setting<bool> DisableCountdownTimer{ "Misc", "DisableCountdownTimer", false,
 		"Disables the countdown timer, may be useful for modders, or those who just want to take a leisurely drive. "
 		"Can also be enabled via -OuttaTime launch parameter." };
 	Setting<bool> EnableLevelSelect{ "Misc", "EnableLevelSelect", false,
 		"Replaces the main menu with a debug level select, can be useful for quickly testing levels. "
 		"Can also be enabled via -LevelSelect launch parameter." };
-	Setting<bool> ShowOutRunMilesOnMenu{ "Misc", "ShowOutRunMilesOnMenu", true,
-		"Changes the \"Not Signed In\" text to also display number of OutRun miles." };
-	Setting<bool> AllowCharacterSelection{ "Misc", "AllowCharacterSelection", false,
-		"Allows character model to be changed on the Edit License screen. New licenses start on a random character." };
 #ifdef _DEBUG
 	Setting<bool> AllowMultipleInstances{ "Misc", "AllowMultipleInstances", false,
 		"Lets more than one copy of the game run at once. Give each copy its own NetworkPort." };
@@ -44,10 +43,10 @@ namespace Settings
 	Setting<std::string> NetworkLocalIP{ "Misc", "NetworkLocalIP", "",
 		"Forces the address other players are told to use, eg. 192.168.0.140. Leave empty to detect it." };
 #endif
-	Setting<bool> AllowMalePassengers{ "Misc", "AllowMalePassengers", false,
-		"Lets a guy ride along when a girl drives with AllowCharacterSelection. Guys borrow some of the girl passenger animations, with some swapped to be less gender-specific." };
 	Setting<bool> RandomHighwayAnimSets{ "Misc", "RandomHighwayAnimSets", false,
 		"Allows game to pick highway animations from other game modes at random, instead of just the one being played." };
+	Setting<std::string> DemonwareServerOverride{ "Misc", "DemonwareServerOverride", "clarissa.port0.org",
+		"Allows redirecting the Demonware master server to a custom server instead. This host should be hosting lobby/auth/STUN." };
 	Setting<bool> ProtectLoginData{ "Misc", "ProtectLoginData", true,
 		"Protects online login data by removing it from savegame files & encrypting against your Windows user account, making "
 		"sure your login details won't be exposed if you share savegame files." };
@@ -423,9 +422,7 @@ public:
 	void declare_settings() override
 	{
 		Settings::AllowCharacterSelection.needs_restart();
-		Settings::AllowCharacterSelection.hidden(true);
 		Settings::AllowMalePassengers.needs_restart();
-		Settings::AllowMalePassengers.hidden(true);
 	}
 
 	bool apply() override
