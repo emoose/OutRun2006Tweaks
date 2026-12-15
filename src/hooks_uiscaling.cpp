@@ -11,6 +11,13 @@ namespace Settings
 		"Only used when UIScalingMode isn't set to Vanilla.",
 		{ "Disable all letterboxing", "Letterbox menus only, disabled in-game",
 		  "Always letterbox (only use with Centered 4:3 UI)" } };
+	Setting<bool> HUDArcadeBottomRow{ "Graphics", "HUDArcadeBottomRow", true,
+		"Moves the race HUD's bottom row (speedometer, speed, km/h, gear bar, AT/MT and REV, Heart Attack heart x and count) down to where "
+		"the arcade OutRun 2 SP draws it. C2C moved it up about 17-25 units (of 480), likely for the TV safe area." };
+	Setting<int> HeartAttackGirlfriendOffsetY{ "Graphics", "HeartAttackGirlfriendOffsetY", 30,
+		"Moves the girlfriend's silhouette in the Heart Attack HUD down by this many units of a 480-line screen. "
+		"C2C draws her about 30 units above the bottom edge; the arcade OutRun 2 SP has her at the bottom. 0 = as C2C.",
+		Range<int>{ -100, 100 } };
 }
 
 enum class ScalingMode
@@ -738,3 +745,115 @@ public:
 	static UIScaling instance;
 };
 UIScaling UIScaling::instance;
+
+// Race HUD bottom row at the arcade positions.
+// Arcade OutRun 2 SP positions (measured from arcade screenshots, 640x480) vs C2C: speed digits (85,423) vs (120,401), Heart Attack count
+// (548,459) vs (518,434), dial translation (-256,144) vs (-219,127). Only the vertical part is applied (C2C also moved
+// them ~30 units inwards; Tweaks' UI scaling handles the sides). Pieces placed by sprite data (km/h, gear bar, girlfriend,
+// heart x) get the offset of the piece next to them, or a measured one. Each hook is a mid hook on the call instruction,
+// so at entry [esp] = first argument: 0x429530(id, x, y, ...) floats, 0x4BA9D0(font, x, y, ...) ints,
+// 0x4393A6(out matrix, x, y, z) floats.
+class HUDArcadeLayout : public Hook
+{
+	struct Site { int addr; int argOffset; bool isFloat; float dy; bool girlfriend; };
+	static constexpr Site Sites[] = {
+		{ 0xB8FB3, 8, true, 17.0f, false },  // speedometer dial + needle translation (0x4B8F30)
+		{ 0xBCFC9, 8, false, 22.0f, false }, // speed digits (0x4BCF10, two branches)
+		{ 0xBD057, 8, false, 22.0f, false },
+		{ 0xBCFDD, 8, true, 22.0f, false },  // km/h label, sprite data position, next to the digits
+		{ 0xBD06B, 8, true, 22.0f, false },
+		{ 0xB9052, 8, true, 25.0f, false },  // gear bar frame (0x2C00A1/A2), measured vs arcade screenshots
+		{ 0xB906A, 8, true, 25.0f, false },  // gear bar lit gear (0x2C00A3..)
+		{ 0xBCEF4, 8, false, 25.0f, false }, // Heart Attack heart count digits (0x4BCD50)
+		{ 0xBE509, 8, true, 25.0f, false },  // Time Attack MT label 0x2C00AA (0x4BE4B0), next to the gear bar
+		{ 0xBE518, 8, true, 25.0f, false },  // Time Attack AT label 0x2C00A9
+		{ 0xB908C, 0, false, 17.0f, false }, // manual REV label 0x2C00D3 (0x42D280, int y just pushed; the call itself is hooked
+		{ 0xB90A9, 0, false, 17.0f, false }, //   by UI scaling), and its shift lamp 0x2C0115: with the dial
+		{ 0xB90EF, 0, false, 17.0f, false }, //   lit shift lamp 0x30002 (0x42D5F0, int y 0x12 just pushed), on the lamp
+		{ 0xBCDF7, 8, true, 0.0f, true },    // Heart Attack girlfriend 0x2C006D (HeartAttackGirlfriendOffsetY)
+		{ 0x81B43, 8, true, 0.0f, true },    // main-menu Heart Attack (girl chosen): silhouette 0x460064 / 0x2C006D / 0x460063 by girl
+	};
+	static constexpr int FrameCall = 0xBEBD4;  // put 0x2C0030 (HUD frame: labels + heart x)
+	static constexpr int FrameAfter = 0xBEBD9;
+	static constexpr float FrameBottomOffset = 25.0f;
+	inline static SafetyHookMid hooks[std::size(Sites)] = {};
+	inline static SafetyHookMid frameOn = {};
+	inline static SafetyHookMid partCopy = {};
+	inline static bool inFrame = false;
+	// 0x428BD0 (one sprite part) right after it copies the matrix stack top into its local matrix (edi = end of the
+	// copy). The frame sprite's parts are screen-space translations (480-line units, y down): labels at y 36-59, the
+	// heart + x part at (445, 409). Parts below y 320 get the bottom-row offset.
+	static void part_copied(safetyhook::Context& ctx)
+	{
+		if (!inFrame)
+			return;
+		float* m = (float*)(ctx.edi - 0x40);
+		if (m[13] > 320.0f)
+			m[13] += FrameBottomOffset;
+	}
+
+	inline static SafetyHookMid frameOff = {};
+
+	template <int I>
+	static void dest(safetyhook::Context& ctx)
+	{
+		const Site& st = Sites[I];
+		float dy = st.girlfriend ? float(Settings::HeartAttackGirlfriendOffsetY.get())
+			: (Settings::HUDArcadeBottomRow ? st.dy : 0.0f);
+		if (dy == 0.0f)
+			return;
+		if (st.isFloat)
+			*(float*)(ctx.esp + st.argOffset) += dy;
+		else
+			*(int*)(ctx.esp + st.argOffset) += int(dy);
+	}
+
+	template <int... I>
+	static void install(std::integer_sequence<int, I...>)
+	{
+		((hooks[I] = safetyhook::create_mid(Module::exe_ptr(Sites[I].addr), dest<I>)), ...);
+	}
+
+	static void frame_on(safetyhook::Context& ctx)
+	{
+		inFrame = *(uint32_t*)ctx.esp == 0x2C0030 && Settings::HUDArcadeBottomRow;
+	}
+	static void frame_off(safetyhook::Context& ctx)
+	{
+		inFrame = false;
+	}
+	// Time Attack AT/MT label, animated form (0x4BE4B0 when [0x830394] is 0): 0x428980 draws 0x2C00AB/AC/AD and then
+	// 0x2C00A9/AA, placed by sprite data, between 0xBE522 and 0xBE571. Same part offset as the frame.
+	static constexpr int AnimLabelStart = 0xBE522;
+	static constexpr int AnimLabelEnd = 0xBE571;
+	inline static SafetyHookMid animOn = {};
+	inline static SafetyHookMid animOff = {};
+	static void anim_on(safetyhook::Context& ctx)
+	{
+		inFrame = Settings::HUDArcadeBottomRow;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "HUDArcadeLayout";
+	}
+
+	bool validate() override
+	{
+		return true;
+	}
+
+	bool apply() override
+	{
+		install(std::make_integer_sequence<int, int(std::size(Sites))>{});
+		frameOn = safetyhook::create_mid(Module::exe_ptr(FrameCall), frame_on);
+		frameOff = safetyhook::create_mid(Module::exe_ptr(FrameAfter), frame_off);
+		partCopy = safetyhook::create_mid(Module::exe_ptr(0x28C0A), part_copied);
+		animOn = safetyhook::create_mid(Module::exe_ptr(AnimLabelStart), anim_on);
+		animOff = safetyhook::create_mid(Module::exe_ptr(AnimLabelEnd), frame_off);
+		return true;
+	}
+	static HUDArcadeLayout instance;
+};
+HUDArcadeLayout HUDArcadeLayout::instance;
