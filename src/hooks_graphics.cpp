@@ -13,20 +13,19 @@
 
 namespace Settings
 {
+	Setting<int> SkyGlowStyle{ "Graphics", "SkyGlowStyle", 1,
+		"Which glow the SkyGlowFactor effect uses.\n0 = C2C/arcade SP glow everywhere (only materials flagged to glow bloom, "
+		"so the OutRun 2 stages show almost none).\n1 = Xbox/original arcade OutRun 2 glow on the OutRun 2 stages (bright "
+		"sky, clouds and road glow), C2C glow elsewhere.\n2 = same as 1, on C2C stages the Xbox colour glow is added to their own glow where their row of the "
+		"game's glow table has a threshold below 1.", Range<int>{ 0, 2 } };
+	Setting<float> SkyGlowStrength{ "Graphics", "SkyGlowStrength", 1.0f,
+		"How strong the glow is: 1 = as designed, 0 = none, 2 = twice as strong.", Range<float>{ 0.0f, 2.0f } };
 	Setting<int> SkyGlowFactor{ "Graphics", "SkyGlowFactor", 4,
-		"If set above 0, restores the glowing sky/track effect from the console versions. Resolution of the glow effect is "
+		"If set above 0, restores the glowing sky/track effect from the console versions.\nResolution of the glow effect is "
 		"divided by the factor value: use 1 for full resolution, or 4 for quarter-res (same factor as console).", Range<int>{ 0, 16 } };
 	Setting<bool> SkyGlowTwoStep{ "Graphics", "SkyGlowTwoStep", true,
 		"Reduces aliasing in the sky glow effect by handling the SkyGlowFactor in two steps. "
 		"Likely not console-accurate, but can help reduce the aliasing with Factor = 4 or higher." };
-	Setting<int> SkyGlowStyle{ "Graphics", "SkyGlowStyle", 1,
-		"Which glow the SkyGlowFactor effect uses. 0 = C2C/arcade SP glow everywhere (only materials flagged to glow bloom, "
-		"so the OutRun 2 stages show almost none). 1 = Xbox/original arcade OutRun 2 glow on the OutRun 2 stages (bright "
-		"sky, clouds and road glow), C2C glow elsewhere. 2 = as 1, and on the other stages the Xbox colour glow is added to their own glow where their row of the "
-		"game's glow table has a threshold below 1.", Range<int>{ 0, 2 } };
-	Setting<float> SkyGlowStrength{ "Graphics", "SkyGlowStrength", 1.0f,
-		"How strong the glow is: 1 = as designed, 0 = none, 2 = twice as strong. Mixes between the picture before and "
-		"after the glow pass, so it works with every SkyGlowStyle.", Range<float>{ 0.0f, 2.0f } };
 	Setting<bool> RestoreXboxBrightness{ "Graphics", "RestoreXboxBrightness", false,
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
 
@@ -1016,8 +1015,8 @@ class RestoreSkyGlow : public Hook
 	// SkyGlowStrength: the glow pass only ever adds to the frame, so the result at
 	// strength s is before + s * (after - before). The frame is copied before the
 	// pass, and afterwards mixed back with alpha blending (blend factors stay within
-	// 0..1): s <= 1: frame = after * s + before * (1 - s); s > 1: a copy of the
-	// result is added once more scaled by (s - 1), and before * (s - 1) taken off.
+	// 0..1): s <= 1: frame = after * s + before * (1 - s); s > 1: the glow alone,
+	// after - before, is added once more scaled by (s - 1).
 	inline static IDirect3DTexture9* GlowStrengthTex[2] = {};
 	inline static UINT GlowStrengthW = 0, GlowStrengthH = 0;
 	static void ReleaseGlowStrength()
@@ -1065,7 +1064,9 @@ class RestoreSkyGlow : public Hook
 		IDirect3DStateBlock9* sb = nullptr;
 		device->CreateStateBlock(D3DSBT_ALL, &sb);
 		IDirect3DSurface9* rt = nullptr;
+		IDirect3DSurface9* depth = nullptr;
 		device->GetRenderTarget(0, &rt);
+		device->GetDepthStencilSurface(&depth);
 		device->SetRenderTarget(0, frame);
 		device->SetDepthStencilSurface(nullptr);
 		device->SetVertexShader(nullptr);
@@ -1105,22 +1106,31 @@ class RestoreSkyGlow : public Hook
 		}
 		else
 		{
-			// frame = after + (s - 1) * after - (s - 1) * before
-			IDirect3DSurface9* after = nullptr;
-			GlowStrengthTex[1]->GetSurfaceLevel(0, &after);
-			device->StretchRect(frame, nullptr, after, nullptr, D3DTEXF_POINT);
-			after->Release();
+			// glow = after - before, never negative, worked out on its own so the 8-bit
+			// frame isn't clipped part way through; then frame = after + (s - 1) * glow
+			IDirect3DSurface9* glow = nullptr;
+			GlowStrengthTex[1]->GetSurfaceLevel(0, &glow);
+			device->StretchRect(frame, nullptr, glow, nullptr, D3DTEXF_POINT);
+			device->SetRenderTarget(0, glow);
+			device->SetViewport(&vp);
+			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_REVSUBTRACT);
+			device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
+			device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+			GlowStrengthQuad(device, GlowStrengthTex[0], w, h);
+
+			device->SetRenderTarget(0, frame);
+			device->SetViewport(&vp);
+			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 			device->SetRenderState(D3DRS_BLENDFACTOR, factor(s - 1.0f));
 			device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_BLENDFACTOR);
-			device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
-			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
 			GlowStrengthQuad(device, GlowStrengthTex[1], w, h);
-			device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_REVSUBTRACT);
-			GlowStrengthQuad(device, GlowStrengthTex[0], w, h);
+			glow->Release();
 		}
 		if (sb) { sb->Apply(); sb->Release(); }
 		device->SetRenderTarget(0, rt ? rt : frame);
+		device->SetDepthStencilSurface(depth);
 		if (rt) rt->Release();
+		if (depth) depth->Release();
 		before->Release();
 		frame->Release();
 	}
@@ -1185,6 +1195,9 @@ public:
 		// SkyGlowTwoStep is read inside MakeReduceBuff on every call, so nothing
 		// needs declaring for it at all.
 		Settings::SkyGlowFactor.watch([] { RebuildGlowBuffers(); });
+
+		Settings::SkyGlowTwoStep.hidden(true); // Hidden: declutter UI, most won't need to ever change this.
+		Settings::SkyGlowFactor.hidden(true); // Hidden: ^
 	}
 
 	bool apply() override
@@ -2971,6 +2984,7 @@ public:
 	void declare_settings() override
 	{
 		Settings::DualQuaternionSkinning.needs_restart();
+		Settings::DualQuaternionSkinning.hidden(true);
 	}
 
 	bool apply() override
