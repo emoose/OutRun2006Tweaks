@@ -13,16 +13,18 @@
 
 namespace Settings
 {
-	Setting<int> SkyGlowStyle{ "Graphics", "SkyGlowStyle", 1,
-		"Which glow the SkyGlowFactor effect uses.\n0 = C2C/arcade SP glow everywhere (only materials flagged to glow bloom, "
-		"so the OutRun 2 stages show almost none).\n1 = Xbox/original arcade OutRun 2 glow on the OutRun 2 stages (bright "
-		"sky, clouds and road glow), C2C glow elsewhere.\n2 = same as 1, on C2C stages the Xbox colour glow is added to their own glow where their row of the "
-		"game's glow table has a threshold below 1.", Range<int>{ 0, 2 } };
+	Setting<int> SkyGlowStyle{ "Graphics", "SkyGlowStyle", 2,
+		"Restores the glowing sky/track effect from the console versions.\n"
+		"C2C glow only: C2C/arcade SP glow everywhere, only materials flagged to glow bloom, so the OutRun 2 stages show almost none.\n"
+		"Xbox glow on OutRun 2 stages: the Xbox/original arcade OutRun 2 glow there (bright sky, clouds and road glow), C2C glow elsewhere.\n"
+		"Xbox glow on all stages: as above, and on C2C stages the Xbox colour glow is added to their own glow where their row of the "
+		"game's glow table has a threshold below 1.",
+		{ "Disabled", "C2C glow only", "Xbox glow on OutRun 2 stages", "Xbox glow on all stages" } };
 	Setting<float> SkyGlowStrength{ "Graphics", "SkyGlowStrength", 1.0f,
 		"How strong the glow is: 1 = as designed, 0 = none, 2 = twice as strong.", Range<float>{ 0.0f, 2.0f } };
 	Setting<int> SkyGlowFactor{ "Graphics", "SkyGlowFactor", 4,
-		"If set above 0, restores the glowing sky/track effect from the console versions.\nResolution of the glow effect is "
-		"divided by the factor value: use 1 for full resolution, or 4 for quarter-res (same factor as console).", Range<int>{ 0, 16 } };
+		"Resolution of the sky glow effect is divided by the factor value: use 1 for full resolution, or 4 for quarter-res "
+		"(same factor as console).", Range<int>{ 1, 16 } };
 	Setting<bool> SkyGlowTwoStep{ "Graphics", "SkyGlowTwoStep", true,
 		"Reduces aliasing in the sky glow effect by handling the SkyGlowFactor in two steps. "
 		"Likely not console-accurate, but can help reduce the aliasing with Factor = 4 or higher." };
@@ -309,6 +311,14 @@ RestoreXboxBrightness RestoreXboxBrightness::instance;
 // more for quality:
 class RestoreSkyGlow : public Hook
 {
+	// SkyGlowStyle values
+	enum class GlowStyle
+	{
+		Disabled,
+		C2COnly,
+		XboxOnOutRun2,
+		XboxOnAll
+	};
 	// (1) The exposure reaches pixel shader constant c7 alpha, but nothing reads
 	// it. Games pixel shaders are assembled by concatenating ps_1_1 snippets looked
 	// up by combiner encoding, and entry for the HDR alpha op holds an empty snippet 
@@ -640,9 +650,7 @@ class RestoreSkyGlow : public Hook
 	inline static SafetyHookInline GlowInit_hook = {};
 	static void __stdcall GlowInit_dest()
 	{
-		// The setup runs even with SkyGlowFactor switched off, so the divisor 
-		// is floored at 1 rather than taken from a setting that can be 0.
-		const int factor = std::max(1, Settings::SkyGlowFactor.get());
+		const int factor = Settings::SkyGlowFactor.get();
 
 		// Sized here rather than in apply because the render resolution is only
 		// known once the game has read its config.
@@ -964,7 +972,7 @@ class RestoreSkyGlow : public Hook
 	// The SP/C2C stages' own glow is the alpha-mask glow above: their rows raise the
 	// exposure (field 0) and other alpha-path fields, which the OutRun 2 rows leave
 	// neutral. Their threshold fields 7-9 are often 1.0 (no colour glow), so they
-	// must keep their own glow; style 2 only adds the colour glow on top where the
+	// must keep their own glow; XboxOnAll only adds the colour glow on top where the
 	// row has a threshold below 1.
 	static bool XboxGlowRowHasThreshold()
 	{
@@ -1137,19 +1145,20 @@ class RestoreSkyGlow : public Hook
 
 	static void __stdcall DispGlowFilter_dest()
 	{
-		const int style = Settings::SkyGlowStyle.get();
+		const GlowStyle style = GlowStyle(Settings::SkyGlowStyle.get());
 		// The original's own conditions: glow switched on in the render config,
 		// and a stage that has glow (pass count 0 = off, on the Xbox too).
-		const bool glowOn = style > 0 && (*Module::exe_ptr<uint8_t>(RenderCfgGlow_Addr) & 3) == 2
+		const bool glowOn = (style == GlowStyle::XboxOnOutRun2 || style == GlowStyle::XboxOnAll)
+			&& (*Module::exe_ptr<uint8_t>(RenderCfgGlow_Addr) & 3) == 2
 			&& *Module::exe_ptr<int>(GlowAmount_Addr) != 0;
 
 		// OutRun 2 course: the Xbox glow alone (its rows give the alpha glow nothing).
 		if (glowOn && XboxGlowRow() >= 0 && DrawXboxGlow())
 			return;
 
-		// Other stages, style 2: colour glow first (it only reads the reduced frame
+		// Other stages, XboxOnAll: colour glow first (it only reads the reduced frame
 		// and writes RGB), then the stage's own alpha-mask glow as usual.
-		if (glowOn && style == 2 && XboxGlowRowHasThreshold())
+		if (glowOn && style == GlowStyle::XboxOnAll && XboxGlowRowHasThreshold())
 			DrawXboxGlow();
 
 		DispGlowFilter_hook.stdcall();
@@ -1195,6 +1204,8 @@ public:
 		// SkyGlowTwoStep is read inside MakeReduceBuff on every call, so nothing
 		// needs declaring for it at all.
 		Settings::SkyGlowFactor.watch([] { RebuildGlowBuffers(); });
+		// Disabled switches the effect off, which frees or makes the buffers
+		Settings::SkyGlowStyle.watch([] { RebuildGlowBuffers(); });
 
 		Settings::SkyGlowTwoStep.hidden(true); // Hidden: declutter UI, most won't need to ever change this.
 		Settings::SkyGlowFactor.hidden(true); // Hidden: ^
@@ -1203,10 +1214,10 @@ public:
 	bool apply() override
 	{
 		// Note: hooks/patches are always applied regardless of INI settings, so they can be changed at runtime
-		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(Settings::SkyGlowFactor.get() > 0 ? 1 : 0));
+		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(GlowStyle(Settings::SkyGlowStyle.get()) != GlowStyle::Disabled ? 1 : 0));
 
 		// The alpha mask fixes (1)-(3) stay on for every style: the SP/C2C stages
-		// keep their own glow in style 2 too.
+		// keep their own glow in XboxOnAll too.
 		{
 			Memory::VP::Patch(Module::exe_ptr(AlphaOpTable_ps11_Entry0Snippet), uintptr_t(Snippet_ps11));
 			Memory::VP::Patch(Module::exe_ptr(AlphaOpTable_ps14_Entry0Snippet), uintptr_t(Snippet_ps14));
@@ -1262,7 +1273,7 @@ public:
 
 		// Release before patching the enabled byte, so it frees resources if needed
 		GlowRelease_dest();
-		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(Settings::SkyGlowFactor.get() > 0 ? 1 : 0));
+		Memory::VP::Patch(Module::exe_ptr<uint8_t>(GlowEnabled_Addr), uint8_t(GlowStyle(Settings::SkyGlowStyle.get()) != GlowStyle::Disabled ? 1 : 0));
 		GlowInit_dest();
 	}
 
