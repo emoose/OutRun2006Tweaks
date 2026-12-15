@@ -1508,9 +1508,14 @@ class FixRevLightGlow : public Hook
 	// The HUD draws the lit REV light (sprite 0x30002) through 0x42D5F0; its last argument is the sprite flags,
 	// pushed as an immediate. The low byte picks the blend: bits 0-3 DESTBLEND, bits 4-7 SRCBLEND (D3DBLEND - 1),
 	// 0 = the default (SRCALPHA / INVSRCALPHA). The Xbox draws this sprite additively: SRCALPHA / ONE = 0x41.
-	static constexpr int RevLight_FlagsPush_Addr = 0xB90E1; // push 0x8000
-	static constexpr uint8_t FlagsPush_Orig[] = { 0x68, 0x00, 0x80, 0x00, 0x00 };
+	// The sprite's bright core sits right of its centre (a darker rim fills the left); the solid draw hid that, but
+	// drawn additively the core lands ~4 HUD units right of the lamp socket, so we also move it 4 units left.
+	static constexpr int RevLight_Call_Addr = 0xB90E1; // push 0x8000; push -1; push 5.0f; push 0x12 (y); push 0x28 (x)
+	static constexpr uint8_t Call_Orig[] = { 0x68, 0x00, 0x80, 0x00, 0x00, 0x6A, 0xFF, 0x68, 0x00, 0x00, 0xA0, 0x40, 0x6A, 0x12, 0x6A, 0x28 };
+	static constexpr int Flags_Offset = 1;
+	static constexpr int X_Offset = 15;
 	static constexpr uint32_t Flags_Additive = 0x8041;
+	static constexpr uint8_t X_Centred = 0x28 - 4;
 
 public:
 	std::string_view description() override
@@ -1530,13 +1535,14 @@ public:
 
 	bool apply() override
 	{
-		uint8_t* push = Module::exe_ptr<uint8_t>(RevLight_FlagsPush_Addr);
-		if (memcmp(push, FlagsPush_Orig, sizeof(FlagsPush_Orig)) != 0)
+		uint8_t* code = Module::exe_ptr<uint8_t>(RevLight_Call_Addr);
+		if (memcmp(code, Call_Orig, sizeof(Call_Orig)) != 0)
 		{
 			spdlog::error("FixRevLightGlow: unexpected code at the REV light draw, not patching");
 			return false;
 		}
-		Memory::VP::Patch<uint32_t>(push + 1, Flags_Additive);
+		Memory::VP::Patch<uint32_t>(code + Flags_Offset, Flags_Additive);
+		Memory::VP::Patch<uint8_t>(code + X_Offset, X_Centred);
 		return true;
 	}
 
