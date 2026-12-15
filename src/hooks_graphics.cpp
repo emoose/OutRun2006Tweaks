@@ -13,7 +13,7 @@ namespace Settings
 		"Xbox glow on OutRun 2 stages: the Xbox/original arcade OutRun 2 glow there (bright sky, clouds and road glow), C2C glow elsewhere.\n"
 		"Xbox glow on all stages: as above, and on C2C stages the Xbox colour glow is added to their own glow where their row of the "
 		"game's glow table has a threshold below 1.",
-		{ "Disabled", "C2C glow only", "Xbox glow on OutRun 2 stages", "Xbox glow on all stages" } };
+		{ "Disabled", "C2C glow only", "Xbox glow on OutRun 2 stages", "Xbox glow on all stages (experimental)" } };
 	Setting<float> SkyGlowStrength{ "Graphics", "SkyGlowStrength", 1.0f,
 		"How strong the glow is: 1 = as designed, 0 = none, 2 = twice as strong.", Range<float>{ 0.0f, 2.0f } };
 	Setting<int> SkyGlowFactor{ "Graphics", "SkyGlowFactor", 4,

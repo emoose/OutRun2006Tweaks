@@ -43,7 +43,7 @@ const std::vector<OverlayWindow*>& Overlay::windows()
 	return sorted;
 }
 
-void Overlay::render_shell()
+bool Overlay::render_shell()
 {
 	const ContentRect content = content_rect();
 
@@ -61,7 +61,8 @@ void Overlay::render_shell()
 
 	// Tab contents scroll in a child of their own, so the tab bar stays at the top rather than
 	// sliding out of view with them.
-	if (ImGui::Begin("OutRun2006Tweaks", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+	bool open = true;
+	if (ImGui::Begin("OutRun2006Tweaks", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 	{
 		if (ImGui::BeginTabBar("##shell"))
 		{
@@ -88,6 +89,8 @@ void Overlay::render_shell()
 		}
 	}
 	ImGui::End();
+
+	return open;
 }
 
 void Overlay::init()
@@ -796,7 +799,11 @@ bool Overlay::render()
 
 	if (overlay_visible)
 	{
-		render_shell();
+		if (!render_shell())
+		{
+			overlay_visible = false;
+			ForceShowCursor(false);
+		}
 
 		// Written as soon as the intro is up rather than when it is dismissed, so
 		// an alt-F4 partway through still counts as having seen it.

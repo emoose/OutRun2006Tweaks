@@ -7,11 +7,26 @@
 // Adds all Setting<T> instances that have been registered.
 class SettingsWindow : public OverlayWindow
 {
-	// Section order of the shipped INI. Anything registered under a section not
-	// listed here is added to the end rather than dropped.
+	// Order of the section list, most used first. Anything registered under a
+	// section not listed here is added to the end rather than dropped.
 	static inline const char* SectionOrder[] = {
-		"Performance", "Graphics", "Controls", "Audio", "CDSwitcher", "Window", "Misc", "Overlay", "Bugfixes",
+		"Controls", "Graphics", "Performance", "Audio", "Window", "Misc", "Overlay", "Bugfixes",
 	};
+
+	// INI sections shown as part of another section's page, grouped before that
+	// page's own settings.
+	static inline const std::pair<std::string_view, std::string_view> SectionAliases[] = {
+		{ "CDSwitcher", "Audio" },
+	};
+
+	static std::string_view display_section(const Settings::SettingBase* setting)
+	{
+		const std::string_view section = setting->section();
+		for (const auto& [from, to] : SectionAliases)
+			if (section == from)
+				return to;
+		return section;
+	}
 
 	std::vector<std::string> sections;
 	int currentSection = 0;
@@ -47,15 +62,16 @@ class SettingsWindow : public OverlayWindow
 		return false;
 	}
 
-	// A section is worth listing if it is named by the search itself, or holds a
-	// setting that is.
+	// A section is worth listing if the search matches its name, or the name or
+	// INI section of a setting it shows.
 	static bool section_matches(std::string_view section, std::string_view search)
 	{
 		if (matches_search(section, search))
 			return true;
 
 		for (const Settings::SettingBase* setting : Settings::SettingBase::registry())
-			if (!setting->hidden() && setting->section() == section && matches_search(setting->key(), search))
+			if (!setting->hidden() && display_section(setting) == section
+				&& (matches_search(setting->key(), search) || matches_search(setting->section(), search)))
 				return true;
 
 		return false;
@@ -150,10 +166,10 @@ public:
 
 	void init() override
 	{
-		// Build the section list once, in the shipped INI's order.
+		// Build the section list once, in SectionOrder's order.
 		for (const char* section : SectionOrder)
 			for (const Settings::SettingBase* setting : Settings::SettingBase::registry())
-				if (!setting->hidden() && setting->section() == section)
+				if (!setting->hidden() && display_section(setting) == section)
 				{
 					sections.emplace_back(section);
 					break;
@@ -163,7 +179,7 @@ public:
 		{
 			if (setting->hidden()) continue;
 
-			const std::string_view section = setting->section();
+			const std::string_view section = display_section(setting);
 			const bool known = std::any_of(sections.begin(), sections.end(),
 				[section](const std::string& known) { return std::string_view(known) == section; });
 
@@ -249,15 +265,36 @@ public:
 				if (ImGui::Button("Configure Input Bindings"))
 					Overlay::IsBindingDialogActive = true;
 
-			if (section == "CDSwitcher" && search.empty())
-				ImGui::Text("Custom tracks can be added in OutRun2006Tweaks.ini [CDTracks] section.");
-
+			std::vector<Settings::SettingBase*> pageSettings;
 			for (Settings::SettingBase* setting : Settings::SettingBase::registry())
 			{
-				if (setting->hidden() || setting->section() != std::string_view(section))
+				if (setting->hidden() || display_section(setting) != std::string_view(section))
 					continue;
-				if (!wholeSection && !matches_search(setting->key(), search))
+				if (!wholeSection && !matches_search(setting->key(), search) && !matches_search(setting->section(), search))
 					continue;
+				pageSettings.emplace_back(setting);
+			}
+
+			// Each aliased section as a group, then the page's own settings.
+			std::stable_sort(pageSettings.begin(), pageSettings.end(),
+				[&section](const Settings::SettingBase* a, const Settings::SettingBase* b)
+				{
+					const bool aOwn = a->section() == std::string_view(section);
+					const bool bOwn = b->section() == std::string_view(section);
+					if (aOwn != bOwn)
+						return bOwn;
+					return a->section() < b->section();
+				});
+
+			std::string_view groupSection = section;
+			for (Settings::SettingBase* setting : pageSettings)
+			{
+				if (setting->section() != groupSection)
+				{
+					groupSection = setting->section();
+					if (groupSection == "CDSwitcher" && search.empty())
+						ImGui::TextUnformatted("Custom tracks can be added in OutRun2006Tweaks.ini [CDTracks] section.");
+				}
 
 				// Warn about Windows.Input.Gaming when showing VibrationMode
 				if (setting == &Settings::VibrationMode && Settings::InputBackend == 0)

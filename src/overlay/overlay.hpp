@@ -132,7 +132,8 @@ private:
 
 	inline static bool s_hasInited = false;
 
-	static void render_shell();
+	// Returns false once the shell window's close button has been clicked.
+	static bool render_shell();
 
 public:
 	static void init();
