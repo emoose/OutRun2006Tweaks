@@ -1510,3 +1510,73 @@ public:
 	static FixSpecularSign instance;
 };
 FixSpecularSign FixSpecularSign::instance;
+
+// While a car's lights are on, its headlight beam is drawn part way through a run of model draws, and that draw
+// changes stage 0's texture, sampler and texture stage states and empties stages 1 to 3 straight on the device.
+// SetMaterialStructure and ChangeTexAttribute only set a state when it differs from what they last set, so the
+// next model whose material matches the last one is drawn with the beam's leftovers: on the driver, wrong hands
+// and head. Putting back what the beam changed on the stages materials use keeps the device in step with those
+// records. Stage 3 holds the scene effect texture, which materials never set, and is left as the beam leaves it.
+class FixHeadlightBeamState : public Hook
+{
+	static constexpr int DrawHeadlightBeam_Addr = 0x16AA0;
+	static constexpr int NumMaterialStages = 3;
+
+	static constexpr D3DSAMPLERSTATETYPE BeamSamplerStates[] = {
+		D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER, D3DSAMP_MIPFILTER
+	};
+	static constexpr D3DTEXTURESTAGESTATETYPE BeamStageStates[] = {
+		D3DTSS_COLORARG1, D3DTSS_COLORARG2, D3DTSS_COLOROP, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2, D3DTSS_ALPHAOP
+	};
+
+	inline static SafetyHookInline DrawHeadlightBeam_hook = {};
+	static int __cdecl DrawHeadlightBeam_dest()
+	{
+		IDirect3DDevice9* device = Game::D3DDevice();
+
+		IDirect3DBaseTexture9* textures[NumMaterialStages] = {};
+		DWORD samplerStates[std::size(BeamSamplerStates)] = {};
+		DWORD stageStates[std::size(BeamStageStates)] = {};
+		for (int i = 0; i < NumMaterialStages; i++)
+			device->GetTexture(i, &textures[i]);
+		for (size_t i = 0; i < std::size(BeamSamplerStates); i++)
+			device->GetSamplerState(0, BeamSamplerStates[i], &samplerStates[i]);
+		for (size_t i = 0; i < std::size(BeamStageStates); i++)
+			device->GetTextureStageState(0, BeamStageStates[i], &stageStates[i]);
+
+		const int result = DrawHeadlightBeam_hook.ccall<int>();
+
+		for (int i = 0; i < NumMaterialStages; i++)
+		{
+			device->SetTexture(i, textures[i]);
+			if (textures[i])
+				textures[i]->Release();
+		}
+		for (size_t i = 0; i < std::size(BeamSamplerStates); i++)
+			device->SetSamplerState(0, BeamSamplerStates[i], samplerStates[i]);
+		for (size_t i = 0; i < std::size(BeamStageStates); i++)
+			device->SetTextureStageState(0, BeamStageStates[i], stageStates[i]);
+
+		return result;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "FixHeadlightBeamState";
+	}
+
+	bool validate() override
+	{
+		return true;
+	}
+
+	bool apply() override
+	{
+		DrawHeadlightBeam_hook = safetyhook::create_inline(Module::exe_ptr(DrawHeadlightBeam_Addr), DrawHeadlightBeam_dest);
+		return !!DrawHeadlightBeam_hook;
+	}
+
+	static FixHeadlightBeamState instance;
+};
+FixHeadlightBeamState FixHeadlightBeamState::instance;
