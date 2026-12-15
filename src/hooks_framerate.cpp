@@ -383,7 +383,7 @@ class ReplaceGameUpdateLoop : public Hook
 				}
 
 				if (Settings::FramerateFastLoad == 3)
-					remaining = min(remaining, FramelimiterFastLoadSleepMs);
+					remaining = std::min(remaining, FramelimiterFastLoadSleepMs);
 
 				// PreciseSleep returns right on the deadline, having spun out
 				// the last part of the wait, so this normally runs once.

@@ -1,8 +1,14 @@
 #pragma once
 
 #include <imgui.h>
+#include <algorithm>
+#include <chrono>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
 #include "game_addrs.hpp"
 #include "overlay.hpp"
 
@@ -140,7 +146,7 @@ public:
 
 			// Center text block vertically
 			float currentYOffset = (windowSize.y - totalTextHeight) / 2.0f;
-			currentYOffset = max(currentYOffset, paddingY);
+			currentYOffset = std::max(currentYOffset, paddingY);
 
 			for (const auto& singleLine : lines) {
 				// Calculate individual line size
@@ -150,7 +156,7 @@ public:
 				if (singleLine != "---")
 				{
 					float offsetX = (windowSize.x - lineSize.x) / 2.0f;
-					offsetX = max(offsetX, paddingX);
+					offsetX = std::max(offsetX, paddingX);
 
 					ImGui::SetCursorPos(ImVec2(offsetX, currentYOffset));
 					ImGui::TextWrapped("%s", singleLine.c_str());

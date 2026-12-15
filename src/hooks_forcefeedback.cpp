@@ -1,4 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <shellapi.h>
 #include "hook_mgr.hpp"
@@ -6,6 +5,7 @@
 #include "game_addrs.hpp"
 
 #include "Xinput.h"
+#include <algorithm>
 
 namespace Settings
 {
@@ -37,7 +37,7 @@ void SetVibration(int userId, float leftMotor, float rightMotor)
     }
     else if (Settings::VibrationMode == 3) // Merge L/R by using whichever is highest
     {
-        leftMotor = rightMotor = max(leftMotor, rightMotor);
+        leftMotor = rightMotor = std::max(leftMotor, rightMotor);
     }
 
     XINPUT_VIBRATION vib{ 0 };

@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <cassert>
+#include <Windows.h>
 #include <DbgHelp.h>
 #pragma comment(lib, "Dbghelp.lib")
 

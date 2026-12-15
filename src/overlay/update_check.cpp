@@ -1,7 +1,7 @@
-#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
 #include <json/json.h>
+#include <algorithm>
 #include <string>
 #include <iostream>
 #include "plugin.hpp"
@@ -26,7 +26,7 @@ uint64_t VersionToInteger(const std::string& version)
 
 	parts.push_back(std::stoi(version.substr(start)));
 	uint64_t value = 0;
-	for (size_t i = 0; i < min(4, parts.size()); ++i)
+	for (size_t i = 0; i < std::min<size_t>(4, parts.size()); ++i)
 		value |= (static_cast<uint64_t>(parts[i]) << ((3 - i) * 16));
 	return value;
 }

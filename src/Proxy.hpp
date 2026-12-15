@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Windows.h>
+
 namespace proxy
 {
 extern HMODULE origModule;

@@ -1,6 +1,14 @@
 #pragma once
 
+#include <Windows.h>
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "game.hpp"
 #include "settings.hpp"
@@ -60,7 +68,7 @@ namespace Game
 		Switch
 	};
 
-	inline static const char* PadTypes[] =
+	inline const char* const PadTypes[] =
 	{
 		"None",
 		"PC",

@@ -3,6 +3,7 @@
 #include "game_addrs.hpp"
 #include <mmiscapi.h>
 #include <mmreg.h>
+#include <algorithm>
 #include <fstream>
 #include <FLAC/stream_decoder.h>
 
@@ -133,7 +134,7 @@ HRESULT CFLACFile::Read(BYTE* pBuffer, DWORD dwSizeToRead, DWORD* pdwSizeRead)
         {
             FLAC__uint64 samplesUntilLoopEnd = m_loopEnd - m_currentSample;
             DWORD bytesUntilLoopEnd = static_cast<DWORD>(samplesUntilLoopEnd * m_pwfx_4->nBlockAlign);
-            numRead = min(bytesUntilLoopEnd, numRead);
+            numRead = std::min(bytesUntilLoopEnd, numRead);
         }
 
         while (m_dwCurrentPosition + numRead > m_dwDecodedDataSize)
@@ -150,7 +151,7 @@ HRESULT CFLACFile::Read(BYTE* pBuffer, DWORD dwSizeToRead, DWORD* pdwSizeRead)
         }
 
         DWORD dwAvailable = m_dwDecodedDataSize - m_dwCurrentPosition;
-        DWORD dwToRead = min(dwAvailable, numRead);
+        DWORD dwToRead = std::min(dwAvailable, numRead);
         if (dwToRead == 0)
             break;
 
@@ -257,7 +258,7 @@ FLAC__StreamDecoderWriteStatus CFLACFile::WriteCallback(const FLAC__StreamDecode
             switch (bps) {
             case 16:
             {
-                INT16 pcm = static_cast<INT16>(max(-32768, min(32767, sample)));
+                INT16 pcm = static_cast<INT16>(std::clamp(sample, -32768, 32767));
                 *(INT16*)outBuffer = pcm;
                 outBuffer += sizeof(INT16);
             }

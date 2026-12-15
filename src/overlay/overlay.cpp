@@ -1,4 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <shellapi.h>
 #include "hook_mgr.hpp"
@@ -60,7 +59,7 @@ void Overlay::render_shell()
 	const ContentRect content = content_rect();
 
 	// default to 1130 width to fully show course editor at fontsize 2.0
-	const ImVec2 windowSize(min(1130.f, content.width - 40.f), min(600.f, content.height - 40.f));
+	const ImVec2 windowSize(std::min(1130.f, content.width - 40.f), std::min(600.f, content.height - 40.f));
 
 	ImGui::SetNextWindowSize(windowSize, ImGuiCond_FirstUseEver);
 	ImGui::SetNextWindowPos(
@@ -736,8 +735,8 @@ static void KeepWindowsOnScreen()
 			continue;
 
 		const ImVec2 pos{
-			std::clamp(window->Pos.x, 0.0f, (std::max)(0.0f, display.x - window->Size.x)),
-			std::clamp(window->Pos.y, 0.0f, (std::max)(0.0f, display.y - window->Size.y)) };
+			std::clamp(window->Pos.x, 0.0f, std::max(0.0f, display.x - window->Size.x)),
+			std::clamp(window->Pos.y, 0.0f, std::max(0.0f, display.y - window->Size.y)) };
 		if (pos.x != window->Pos.x || pos.y != window->Pos.y)
 			ImGui::SetWindowPos(window, pos);
 	}

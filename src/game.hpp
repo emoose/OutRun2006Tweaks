@@ -1,6 +1,9 @@
 #pragma once
+#include <Windows.h>
 #include <d3d9types.h>
 #include <Xinput.h>
+#include <cstdint>
+#include <string>
 #include <unordered_map>
 
 #define D3DX_DEFAULT ULONG_MAX
@@ -31,7 +34,7 @@ typedef void (__fastcall *fn_1args_class)(void* thisptr, void* unused, void* a1)
 #define XINPUT_DIGITAL_RS_LEFT      0x4000000
 #define XINPUT_DIGITAL_RS_RIGHT     0x8000000
 
-inline static const std::unordered_map<std::string, uint32_t> XInputButtonMap = {
+inline const std::unordered_map<std::string, uint32_t> XInputButtonMap = {
 	{"up", XINPUT_GAMEPAD_DPAD_UP},
 	{"down", XINPUT_GAMEPAD_DPAD_DOWN},
 	{"left", XINPUT_GAMEPAD_DPAD_LEFT},

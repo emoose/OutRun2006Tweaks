@@ -1,9 +1,15 @@
 #pragma once
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 #include <memory>
+#include <cmath>
+#include <filesystem>
+#include <mutex>
+#include <ostream>
+#include <string_view>
 
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
@@ -1051,7 +1057,7 @@ public:
 			}
 			else if (Settings::ImpulseVibrationMode == 3) // Merge L/R by using whichever is highest
 			{
-				impulseLeft = impulseRight = max(left, right);
+				impulseLeft = impulseRight = std::max(left, right);
 			}
 			impulseLeft = impulseLeft * Settings::ImpulseVibrationLeftMultiplier;
 			impulseRight = impulseRight * Settings::ImpulseVibrationRightMultiplier;

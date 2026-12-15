@@ -1,6 +1,7 @@
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
+#include <algorithm>
 
 namespace Settings
 {
@@ -72,7 +73,7 @@ class UIScaling : public Hook
 		if (mode == ScalingMode::KeepCentered || mode == ScalingMode::OnlineArcade)
 		{
 			// Multiply by the smallest scale factor
-			float scale = min(Game::screen_scale->x, Game::screen_scale->y);
+			float scale = std::min(Game::screen_scale->x, Game::screen_scale->y);
 
 			pScaling->x = (pScaling->x / Game::screen_scale->x) * scale;
 			pScaling->y = (pScaling->y / Game::screen_scale->y) * scale;
@@ -117,7 +118,7 @@ class UIScaling : public Hook
 		D3DXVECTOR4 bottomRight{ 0 };
 
 		// Multiply by the smallest scale factor
-		const float scaleY = min(Game::screen_scale->x, Game::screen_scale->y);
+		const float scaleY = std::min(Game::screen_scale->x, Game::screen_scale->y);
 
 		// TopLeft
 		vec.x = a1->TopLeft_54.x;
@@ -307,7 +308,7 @@ class UIScaling : public Hook
 
 		float* vtxStream = (float*)(ctx.ecx);
 
-		float scale = min(Game::screen_scale->x, Game::screen_scale->y);
+		float scale = std::min(Game::screen_scale->x, Game::screen_scale->y);
 		float centering = (Game::screen_resolution->x - (Game::original_resolution.x * scale)) / 2;
 
 		float x1 = vtxStream[0];
@@ -330,7 +331,7 @@ class UIScaling : public Hook
 
 		float* vtxStream = (float*)(ctx.esp + 0x80);
 
-		float scale = min(Game::screen_scale->x, Game::screen_scale->y);
+		float scale = std::min(Game::screen_scale->x, Game::screen_scale->y);
 		float centering = (Game::screen_resolution->x - (Game::original_resolution.x * scale)) / 2;
 
 		float x1 = vtxStream[0];
@@ -353,7 +354,7 @@ class UIScaling : public Hook
 
 		float* vtxStream = (float*)(ctx.edx);
 
-		float scale = min(Game::screen_scale->x, Game::screen_scale->y);
+		float scale = std::min(Game::screen_scale->x, Game::screen_scale->y);
 		float centering = (Game::screen_resolution->x - (Game::original_resolution.x * scale)) / 2;
 
 		float x1 = vtxStream[0];

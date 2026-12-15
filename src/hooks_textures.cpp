@@ -7,6 +7,7 @@
 #include <ddraw.h>
 #include <unordered_set>
 #include <array>
+#include <algorithm>
 
 namespace Settings
 {
@@ -235,8 +236,8 @@ HRESULT D3DXCreateTextureFromFileInMemoryEx_Custom(
 		}
 
 		// Calculate mip size
-		UINT mipWidth = max(1U, Width >> mipLevel);
-		UINT mipHeight = max(1U, Height >> mipLevel);
+		UINT mipWidth = std::max(1U, Width >> mipLevel);
+		UINT mipHeight = std::max(1U, Height >> mipLevel);
 		size_t mipSize = D3DXGetFormatSize(format_present, mipWidth, mipHeight);
 
 		if (format_orig == D3DFMT_A8B8G8R8)

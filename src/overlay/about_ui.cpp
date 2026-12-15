@@ -1,4 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <shellapi.h>
 
@@ -101,7 +100,7 @@ public:
 		text_centred_dim("Thanks to jpviegas81 for contributions!");
 		ImGui::Dummy(ImVec2(0.0f, lineHeight * 0.5f));
 
-		const float measure = min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 34.0f);
+		const float measure = std::min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 34.0f);
 		const float margin = (ImGui::GetContentRegionAvail().x - measure) * 0.5f;
 
 		text_centred("OutRun2006Tweaks is free and open-source software, licensed under the GNU GPLv3.");

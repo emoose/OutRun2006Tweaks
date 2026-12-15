@@ -1,4 +1,3 @@
-#define NOMINMAX
 #include "hook_mgr.hpp"
 #include "plugin.hpp"
 #include "game_addrs.hpp"
@@ -837,7 +836,7 @@ class RestoreSkyGlow : public Hook
 
 		// The table keeps two of the three blur steps of the Xbox; the first one
 		// continues the same progression.
-		const float step0 = (std::max)(0.0f, 2.0f * step1 - step2);
+		const float step0 = std::max(0.0f, 2.0f * step1 - step2);
 
 		// Logged when the source row or the fade (in tenths) changes.
 		static int loggedKey = -1;

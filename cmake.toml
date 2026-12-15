@@ -123,7 +123,8 @@ include-directories = ["shared/", "src/", "include/",
 compile-options = ["/GS-", "/bigobj", "/EHa", "/MP", "/utf-8"]
 link-options = ["/DEBUG", "/OPT:REF", "/OPT:ICF"]
 compile-features = ["cxx_std_20"]
-compile-definitions = ["_SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING", "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", "DIRECTINPUT_VERSION=0x0800"]
+# WIN32_LEAN_AND_MEAN is defined empty to match the plain #define in miniz.c and Patterns.cpp, which a value of 1 would warn about
+compile-definitions = ["_SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING", "_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", "DIRECTINPUT_VERSION=0x0800", "WIN32_LEAN_AND_MEAN=", "NOMINMAX"]
 link-libraries = [
     "spdlog",
     "safetyhook",

@@ -623,7 +623,7 @@ static void RestoreParticles()
 		if (!src.particles || src.particleStride <= 0)
 			continue;
 
-		const int count = min(src.particleCount, NLPartMaxParticles);
+		const int count = std::min(src.particleCount, NLPartMaxParticles);
 		for (int i = 0; i < count; i++)
 		{
 			if (!ParticleEntryOverridden[s][i])
@@ -674,7 +674,7 @@ static void InterpolateParticles(float alpha)
 
 			sourcesSeen++;
 
-			const int count = min(src.particleCount, NLPartMaxParticles);
+			const int count = std::min(src.particleCount, NLPartMaxParticles);
 			for (int i = 0; i < count; i++)
 			{
 				auto* particle = reinterpret_cast<NLPartParticle*>(

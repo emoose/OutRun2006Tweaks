@@ -1,4 +1,3 @@
-#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <shellapi.h>
 #include "hook_mgr.hpp"
@@ -6,6 +5,7 @@
 #include "game_addrs.hpp"
 #include <imgui.h>
 #include "notifications.hpp"
+#include <algorithm>
 #include <array>
 #include <random>
 #include "overlay.hpp"
@@ -277,7 +277,7 @@ class CourseReplacement : public Hook
 
 		if (!doCourseReplacement || !CustomStageTableCount)
 		{
-			CustomStageTableCount = min(*SumoScript_StageTableCount, CustomStageTable.size());
+			CustomStageTableCount = std::min<size_t>(*SumoScript_StageTableCount, CustomStageTable.size());
 			memcpy(CustomStageTable.data(), (void*)ctx.ebx, sizeof(StageTable_mb) * CustomStageTableCount);
 
 			// Now stage table is inited, load in any saved code we have

@@ -1,9 +1,9 @@
-#define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #include <shellapi.h>
 #include <winioctl.h>
 #include <hidsdi.h>
 
+#include <algorithm>
 #include <queue>
 
 #include "hook_mgr.hpp"
@@ -161,7 +161,7 @@ class ImpulseVibration : public Hook
             }
             else if (Settings::ImpulseVibrationMode == 3) // Merge L/R by using whichever is highest
             {
-                leftTriggerInput = rightTriggerInput = max(leftTriggerInput, rightTriggerInput);
+                leftTriggerInput = rightTriggerInput = std::max(leftTriggerInput, rightTriggerInput);
             }
 
             uint8_t buf[9] = { 0 };

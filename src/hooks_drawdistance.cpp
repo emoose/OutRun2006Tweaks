@@ -493,7 +493,7 @@ class DrawDistanceIncrease : public Hook
 			// CANYON: when cur section is lower than 30 (car inside bunki), limit draw dist to ~80
 			// prevents some far-off stage parts drawing in the air
 			if (*Game::stg_stage_num == STAGE_GRAND_CANYON && CsLengthNum < 30)
-				maxDrawDistance = min(maxDrawDistance, 80);
+				maxDrawDistance = std::min(maxDrawDistance, 80);
 		}
 
 		NumObjects = *(int*)(ctx.esp + 0x18);
