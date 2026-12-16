@@ -35,6 +35,22 @@ namespace Settings
 	Setting<float> ShadowSlopeBias{ "Graphics", "ShadowSlopeBias", 0.5f,
 		"Slope bias for the restored shadow map; raise to remove stripes on self-shadowed cars, lower if shadows lift away from them.",
 		Range<float>{ 0.0f, 8.0f } };
+	Setting<float> ShadowNormalOffset{ "Graphics", "ShadowNormalOffset", 1.0f,
+		"Shadow map texels to move each surface out along its normal before the shadow test; raise to remove stripes where shadows meet a car, 0 to disable.",
+		Range<float>{ 0.0f, 4.0f } };
+	Setting<bool> CarShadowsFromModel{ "Graphics", "CarShadowsFromModel", true,
+		"Cars cast their restored shadow from the car itself: traffic and rival cars instead of a rough stand-in shape." };
+	Setting<bool> CarShadowsFromModelPlayer{ "Graphics", "CarShadowsFromModelPlayer", false,
+		"Shadow taken from player car instead of its low detail stencil shadow." };
+	Setting<float> CarShadowBlobInShadow{ "Graphics", "CarShadowBlobInShadow", 0.4f,
+		"Strength of the shadow under cars where it overlaps a cast shadow. Lower to soften the light band between the two; 1 for the original look.",
+		Range<float>{ 0.0f, 1.0f } };
+	Setting<bool> FixCarShadowSeams{ "Graphics", "FixCarShadowSeams", true,
+		"Removes the seam down the middle of traffic and rival car shadows, and the dark line along their edge." };
+	Setting<float> CarBaseShadowOpacity{ "Graphics", "CarBaseShadowOpacity", 1.0f,
+		"Restores the player car base shadow that was included in other C2C ports. Opacity = 1.0 can help mask some issues "
+		"with the stencil shadowing; Xbox C2C uses 0.5, but that makes it very transparent on PC.", Range<float>{ 0.0f, 1.0f } };
+
 	Setting<bool> ForcePixelShader14{ "Graphics", "ForcePixelShader14", false,
 		"Builds the game's pixel shaders as ps_1_4, which it otherwise only does on AMD cards." };
 
@@ -62,10 +78,6 @@ namespace Settings
 	Setting<bool> FixZBufferPrecision{ "Graphics", "FixZBufferPrecision", true,
 		"Fixes Z-Buffer precision issues, greatly reducing z-fighting and distant object drawing issues "
 		"(eg. signs/buildings will have much less pop-in)." };
-	Setting<float> CarBaseShadowOpacity{ "Graphics", "CarBaseShadowOpacity", 1.0f,
-		"Restores the player car base shadow that was included in other C2C ports. Opacity = 1.0 can help mask some issues "
-		"with the stencil shadowing; Xbox C2C uses 0.5, but that makes it very transparent on PC.", Range<float>{ 0.0f, 1.0f } };
-
 	Setting<int> VSync{ "Performance", "VSync", 1,
 		"Syncs rendering to your displays refresh rate to reduce screen tearing.",
 		{ "Disabled", "Enabled", "Half-refresh-rate" } };
@@ -145,17 +157,32 @@ public:
 };
 UseHiDefCharacters UseHiDefCharacters::instance;
 
+// The flat shadow models drawn under cars: the player car's base shadow and the
+// traffic and rival car shadows. RestoreXboxShadows marks their draws so that
+// RebuildPixelShaders can fade them where the shadow map already darkens the ground.
+namespace ShadowBlobs
+{
+	inline std::unordered_set<uint32_t> Objects;
+	inline bool Drawing = false;
+
+	// Set while the player car is drawn into the shadow map, which its base
+	// shadow must stay out of.
+	inline bool CasterPass = false;
+}
+
 class RestoreCarBaseShadow : public Hook
 {
 	static void __cdecl CalcPeraShadow(int a1, int a2, int a3, float a4)
 	{
 		// These call sites were nullsub_1 calls on PC, so skipping the draw
 		// restores exactly what the game did without the shadow.
-		if (Settings::CarBaseShadowOpacity <= 0.f)
+		if (Settings::CarBaseShadowOpacity <= 0.f || ShadowBlobs::CasterPass)
 			return;
 
 		// CalcPeraShadow code from C2C Xbox
 		EVWORK_CAR* car = Game::pl_car();
+
+		ShadowBlobs::Objects.insert(uint32_t(a1));
 
 		Game::mxPushLoadMatrix(&car->matrix_B0);
 		Game::mxTranslate(0.0f, 0.05f, 0.0f);
@@ -189,6 +216,169 @@ public:
 	static RestoreCarBaseShadow instance;
 };
 RestoreCarBaseShadow RestoreCarBaseShadow::instance;
+
+// Traffic and rival car shadows are a flat mesh of two mirrored halves: u runs
+// from 0 at each outer edge to exactly 1.0 down the centreline, over a half blob
+// texture that is transparent in its u = 0 column and dark in its last. The
+// materials ask for wrap addressing, so bilinear filtering averages each edge
+// with the opposite one: the centreline comes out at half strength, a seam, and
+// the outer edge picks up half the dark centre, a black line beside the car. The
+// shadows authored with mirror addressing don't, and clamping these does the
+// same: an edge sample repeats the edge texel.
+class FixCarShadowSeams : public Hook
+{
+	static constexpr int GetOthcarInfoTable_Addr = 0x866C0;
+	static constexpr int XmtsetTable_Addr = 0x3C2800;
+	static constexpr int XmtsetTable_Count = 547;
+	static constexpr int Xmtset_Size = 72;
+	static constexpr int Xmtset_ObjNum = 12;
+	static constexpr int Xmtset_ObjTbl = 32;
+
+	static constexpr int Object_Size = 0x3C;
+	static constexpr int Object_Header = 0x18;
+	static constexpr int Object_VtxFormats = 0x30;
+	static constexpr int Object_Materials = 0x34;
+	static constexpr int Header_NumVtxFormats = 36;
+	static constexpr int Header_NumMaterials = 44;
+	static constexpr int VtxFormat_Size = 44;
+	static constexpr int VtxFormat_BufferSize = 28;
+	static constexpr int VtxFormat_Stride = 36;
+	static constexpr int Material_Size = 88;
+	static constexpr int Material_Attrib = 4;
+	static constexpr int Material_Stage0TexAttrib = 8;
+
+	// s_car_model -> lod[5] -> { body, cont }; body->Shadow_4, cont->field_10
+	static constexpr int CarModel_LodCount = 5;
+	static constexpr int Body_Shadow = 4;
+	static constexpr int Cont_Shadow = 0x10;
+
+	static constexpr uint32_t Address_Wrap = 1;
+	static constexpr uint32_t Address_Clamp = 3;
+	static constexpr uint32_t Blend_AlphaMask = 0xFF00;
+	static constexpr uint32_t Blend_Alpha = 0x5400;  // SRCALPHA / INVSRCALPHA
+	static constexpr int MaxShadowVertices = 32;
+
+	static uint8_t* FindObject(uint32_t id)
+	{
+		const uint32_t set = id >> 16;
+		const uint32_t index = id & 0xFFFF;
+		if (id == 0xFFFFFFFF || set >= XmtsetTable_Count)
+			return nullptr;
+
+		uint8_t* xmtset = Module::exe_ptr<uint8_t>(XmtsetTable_Addr) + set * Xmtset_Size;
+		auto** objects = *reinterpret_cast<uint8_t***>(xmtset + Xmtset_ObjTbl);
+		if (!objects || !*objects || index >= *reinterpret_cast<uint32_t*>(xmtset + Xmtset_ObjNum))
+			return nullptr;
+		return *objects + index * Object_Size;
+	}
+
+	// Only a small all-alpha-blended mesh: some rival car files have the body as
+	// their object 0.
+	static bool IsShadowMesh(uint8_t* object)
+	{
+		auto* header = *reinterpret_cast<uint8_t**>(object + Object_Header);
+		auto* formats = *reinterpret_cast<uint8_t**>(object + Object_VtxFormats);
+		auto* materials = *reinterpret_cast<uint8_t**>(object + Object_Materials);
+		if (!header || !formats || !materials)
+			return false;
+
+		int vertices = 0;
+		const int numFormats = *reinterpret_cast<int*>(header + Header_NumVtxFormats);
+		for (int f = 0; f < numFormats; f++)
+		{
+			const uint8_t* format = formats + f * VtxFormat_Size;
+			const uint32_t stride = *reinterpret_cast<const uint32_t*>(format + VtxFormat_Stride);
+			if (stride)
+				vertices += *reinterpret_cast<const uint32_t*>(format + VtxFormat_BufferSize) / stride;
+		}
+		if (vertices == 0 || vertices > MaxShadowVertices)
+			return false;
+
+		const int numMaterials = *reinterpret_cast<int*>(header + Header_NumMaterials);
+		for (int m = 0; m < numMaterials; m++)
+			if ((*reinterpret_cast<uint32_t*>(materials + m * Material_Size + Material_Attrib) & Blend_AlphaMask) != Blend_Alpha)
+				return false;
+		return numMaterials > 0;
+	}
+
+	// Texture attribute words this switched from wrap to clamp, so that switching
+	// the setting off only touches those: a few shadows are authored with clamp.
+	inline static std::unordered_set<uint32_t*> Clamped;
+
+	static uint32_t SwapAddressing(uint32_t attrib, uint32_t from, uint32_t to)
+	{
+		for (int shift : { 10, 13 }) // U, then V
+			if (((attrib >> shift) & 7) == from)
+				attrib = (attrib & ~(7u << shift)) | (to << shift);
+		return attrib;
+	}
+
+	static void UpdateShadow(uint32_t id, bool clamp)
+	{
+		uint8_t* object = FindObject(id);
+		if (!object || !IsShadowMesh(object))
+			return;
+		ShadowBlobs::Objects.insert(id);
+
+		auto* header = *reinterpret_cast<uint8_t**>(object + Object_Header);
+		auto* materials = *reinterpret_cast<uint8_t**>(object + Object_Materials);
+		const int numMaterials = *reinterpret_cast<int*>(header + Header_NumMaterials);
+		for (int m = 0; m < numMaterials; m++)
+		{
+			auto* attrib = reinterpret_cast<uint32_t*>(materials + m * Material_Size + Material_Stage0TexAttrib);
+			if (clamp)
+			{
+				const uint32_t swapped = SwapAddressing(*attrib, Address_Wrap, Address_Clamp);
+				if (swapped != *attrib)
+				{
+					*attrib = swapped;
+					Clamped.insert(attrib);
+				}
+			}
+			else if (Clamped.erase(attrib))
+				*attrib = SwapAddressing(*attrib, Address_Clamp, Address_Wrap);
+		}
+	}
+
+	// The draw code looks the table up for every car it draws, so the shadow
+	// models are checked here, once they have loaded, and again after a reload.
+	inline static SafetyHookInline GetOthcarInfoTable_hook = {};
+	static uint8_t* __cdecl GetOthcarInfoTable_dest(int kind)
+	{
+		uint8_t* entry = GetOthcarInfoTable_hook.ccall<uint8_t*>(kind);
+		auto* carModel = entry ? *reinterpret_cast<uint8_t**>(entry) : nullptr;
+		if (!carModel)
+			return entry;
+
+		const bool clamp = Settings::FixCarShadowSeams;
+		for (int lod = 0; lod < CarModel_LodCount; lod++)
+		{
+			auto* model = reinterpret_cast<uint8_t**>(carModel)[lod];
+			if (!model)
+				continue;
+			if (auto* body = reinterpret_cast<uint8_t**>(model)[0])
+				UpdateShadow(*reinterpret_cast<uint32_t*>(body + Body_Shadow), clamp);
+			if (auto* cont = reinterpret_cast<uint8_t**>(model)[1])
+				UpdateShadow(*reinterpret_cast<uint32_t*>(cont + Cont_Shadow), clamp);
+		}
+		return entry;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "FixCarShadowSeams";
+	}
+
+	bool apply() override
+	{
+		GetOthcarInfoTable_hook = safetyhook::create_inline(Module::exe_ptr(GetOthcarInfoTable_Addr), GetOthcarInfoTable_dest);
+		return !!GetOthcarInfoTable_hook;
+	}
+
+	static FixCarShadowSeams instance;
+};
+FixCarShadowSeams FixCarShadowSeams::instance;
 
 // psSetTextureColorOp is __usercall: eax is the stage, edx the op.
 static uintptr_t PsSetTextureColorOp_Ptr = 0;
@@ -716,13 +906,27 @@ class RebuildPixelShaders : public Hook
 		return true;
 	}
 
+	// A shadow model under a car is black texels faded by alpha. Where the shadow map
+	// already darkens the ground its alpha is scaled down to this strength, so the
+	// two shadows don't multiply into a dark core with a hard step at its edge.
+	// The shadow map's compare result reaches every channel, alpha included. The
+	// strength goes in c5, stage 2's second constant, which these single texture
+	// materials never use.
+	static float BlobStrength()
+	{
+		return ShadowBlobs::Drawing ? std::clamp(Settings::CarShadowBlobInShadow.get(), 0.0f, 1.0f) : 1.0f;
+	}
+
 	static bool BuildTokens(std::vector<uint32_t>& out, bool emulateV1, bool includeShadow)
 	{
 		const bool ps14 = *Module::exe_ptr<uint8_t>(UsePs14_Addr) != 0;
 		const uint32_t standIn = ps14 ? 5 : 1;
+		const float blobStrength = BlobStrength();
 
 		out.clear();
 		out.push_back(ps14 ? 0xFFFF0104 : 0xFFFF0101);
+		if (blobStrength < 1.0f)
+			out.insert(out.end(), { 0x00000051, 0xA00F0005, 0, 0, 0, std::bit_cast<uint32_t>(blobStrength) }); // def c5
 
 		if (!ps14)
 			for (const uint32_t* t = Module::exe_ptr<uint32_t>(Ps11Prelude_Addr); *t != EndToken; t++)
@@ -782,6 +986,15 @@ class RebuildPixelShaders : public Hook
 					out.insert(out.end(), { 0x00000005, 0x80070004, 0x80E40004, 0x80E40003 }); // mul r4.xyz, r4, r3
 				else
 					out.insert(out.end(), { 0x00000005, 0x80070000, 0x80E40000, 0xB0E40003 }); // mul r0.xyz, r0, t3
+				if (blobStrength < 1.0f)
+				{
+					if (ps14)
+						out.insert(out.end(), { 0x00000002, 0x80180003, 0xA0FF0005, 0x80FF0003,   // add_sat r3.w, c5.w, r3.w
+							0x00000005, 0x80080004, 0x80FF0004, 0x80FF0003 });                     // mul r4.w, r4.w, r3.w
+					else
+						out.insert(out.end(), { 0x00000002, 0xB0180003, 0xA0FF0005, 0xB0FF0003,   // add_sat t3.w, c5.w, t3.w
+							0x00000005, 0x80080000, 0x80FF0000, 0xB0FF0003 });                     // mul r0.w, r0.w, t3.w
+				}
 				if (!AppendOp(out, ps14 ? AlphaOp_ps14_Addr : AlphaOp_ps11_Addr, AlphaOpRows, alphaIn[i], alphaOut[i], ps14))
 					LogMissing("alpha", alphaIn[i], alphaOut[i]);
 				continue;
@@ -906,6 +1119,8 @@ class RebuildPixelShaders : public Hook
 		std::string key(reinterpret_cast<const char*>(Module::exe_ptr<uint8_t>(Psd_Addr)), Psd_Size);
 		key.push_back(char(*usePs14));
 		key.push_back(char(specular));
+		const float blobStrength = BlobStrength();
+		key.append(reinterpret_cast<const char*>(&blobStrength), sizeof(blobStrength));
 
 		if (auto it = ShaderCache.find(key); it != ShaderCache.end())
 		{
@@ -968,6 +1183,7 @@ public:
 	void declare_settings() override
 	{
 		Settings::ForcePixelShader14.hidden(true);
+		Settings::RestoreXboxSpecular.hidden(true);
 		Settings::RestoreXboxShading.watch([] { PatchTextureAlphaBlendOperand(Settings::RestoreXboxShading); });
 	}
 
@@ -1061,13 +1277,6 @@ class RestoreXboxShadows : public Hook
 	static constexpr uint32_t TexCoordSource_CameraSpacePosition = 0x20000;
 	static constexpr uint32_t TextureTransform_Projected4 = 0x104;
 
-	static constexpr int TextureMode_Addr = 0x49B5FC;      // per stage, 16 bytes apart
-	static constexpr int CombinerStage_Addr = 0x49B638;    // per stage, 0x128 bytes apart
-	static constexpr int CombinerStage_Size = 0x128;
-	static constexpr int TextureColorOp_Addr = 0x49B5E4;
-	static constexpr int TextureAlphaOp_Addr = 0x49BD30;
-	static constexpr int ConstructShader_Addr = 0x49BC00;
-	static constexpr uint32_t Op_Custom = 27;
 
 	// After Sumo_ShaderCombine has filled the vertex shader token buffer.
 	static constexpr int ShaderCombined_Addr = 0xFE6F;
@@ -1076,8 +1285,34 @@ class RestoreXboxShadows : public Hook
 	static constexpr int Tex3Effect_Fragment_Addr = 0x2215B8;
 	static constexpr int VsMaxSlots = 128; // vs_1_1
 
+	// SetShadowProjection's game projection: half width at +12, half height at +8.
+	static constexpr int ShadowProjectionParams_Addr = 0x351B2C;
+
+	// Normal offset shadows. A surface nearly side-on to the sun has a depth that
+	// changes a lot across one shadow map texel, so it compares against its own
+	// stored depth and shadows itself in stripes; no depth bias fixes that without
+	// lifting shadows off everything else. Moving the point looked up out along
+	// its normal, by up to a texel or so, scaled by 1 - (N.L)^2 so surfaces facing
+	// the sun barely move, clears it. In the combined shaders r11 holds the object
+	// space position, r10 the object space normal and c37 the object space sun
+	// direction; c50 is unused by the game and holds (1, 0, 0, offset).
+	static constexpr int NormalOffset_Const = 50;
+	static constexpr int NormalOffsetEffect_Slots = 11;
+	static constexpr uint32_t NormalOffsetEffect[] = {
+		0x08, 0x80080008, 0x80E4000A, 0xA0E40025,             // dp3 r8.w, r10, c37
+		0x05, 0x80080008, 0x80FF0008, 0x80FF0008,             // mul r8.w, r8.w, r8.w
+		0x02, 0x80080008, 0xA0000032, 0x81FF0008,             // add r8.w, c50.x, -r8.w
+		0x0B, 0x80080008, 0x80FF0008, 0xA0AA0032,             // max r8.w, r8.w, c50.z
+		0x05, 0x80080008, 0x80FF0008, 0xA0FF0032,             // mul r8.w, r8.w, c50.w
+		0x04, 0x80070008, 0x80E4000A, 0x80FF0008, 0x80E4000B, // mad r8.xyz, r10, r8.w, r11
+		0x01, 0x80080008, 0x80FF000B,                         // mov r8.w, r11.w
+		0x09, 0xE0010003, 0x80E40008, 0xA0E40050,             // dp4 oT3.x, r8, c80
+		0x09, 0xE0020003, 0x80E40008, 0xA0E40051,             // dp4 oT3.y, r8, c81
+		0x09, 0xE0040003, 0x80E40008, 0xA0E40052,             // dp4 oT3.z, r8, c82
+		0x09, 0xE0080003, 0x80E40008, 0xA0E40053,             // dp4 oT3.w, r8, c83
+	};
+
 	inline static bool DepthTextureSupported = false;
-	inline static bool ShadowBound = false;
 
 	static IDirect3DTexture9* ShadowDepthTexture()
 	{
@@ -1142,25 +1377,57 @@ class RestoreXboxShadows : public Hook
 	static constexpr int SetShadowProjection_Addr = 0x22820;
 	static constexpr int SetDefaultRenderState_Addr = 0x8880;
 
+	// The traffic cars CarShadowsFromModel draws are several meshes whose seams
+	// leave sub-texel cracks, which the map rasterises as dotted lines of light.
+	// Drawing the pass without culling lets the far side of a model fill them;
+	// the faces nearest the sun still win the depth test. ChangeMatAttribute sets
+	// the cull mode per material, from its double sided flag, with the mode in esi.
+	static constexpr int ChangeMatAttribute_CullMode_Addr = 0x901B;
+	inline static bool InShadowPass = false;
+
+	inline static SafetyHookMid ChangeMatAttribute_CullMode_hook = {};
+	static void ChangeMatAttribute_CullMode_dest(safetyhook::Context& ctx)
+	{
+		if (InShadowPass)
+			ctx.esi = D3DCULL_NONE;
+	}
+
 	inline static SafetyHookInline SetShadowProjection_hook = {};
 	static HRESULT __cdecl SetShadowProjection_dest(void* work, uint32_t flags)
 	{
 		const HRESULT result = SetShadowProjection_hook.ccall<HRESULT>(work, flags);
 		if (Settings::RestoreXboxShadows && DepthTextureSupported)
 			if (IDirect3DDevice9* device = Game::D3DDevice())
+			{
 				device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, std::bit_cast<DWORD>(Settings::ShadowSlopeBias.get()));
+				InShadowPass = Settings::CarShadowsFromModel;
+				if (InShadowPass)
+					device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+			}
 		return result;
 	}
 
 	// Called when the shadow pass ends, among other places; nothing else uses a
-	// slope bias.
+	// slope bias or draws without culling.
 	inline static SafetyHookInline SetDefaultRenderState_hook = {};
 	static void __cdecl SetDefaultRenderState_dest()
 	{
+		// Before the reset, which sets the cull mode through ChangeMatAttribute.
+		InShadowPass = false;
 		SetDefaultRenderState_hook.ccall();
 		if (IDirect3DDevice9* device = Game::D3DDevice())
 			device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
 	}
+
+	static constexpr int TextureMode_Addr = 0x49B5FC;      // per stage, 16 bytes apart
+	static constexpr int CombinerStage_Addr = 0x49B638;    // per stage, 0x128 bytes apart
+	static constexpr int CombinerStage_Size = 0x128;
+	static constexpr int TextureColorOp_Addr = 0x49B5E4;
+	static constexpr int TextureAlphaOp_Addr = 0x49BD30;
+	static constexpr int ConstructShader_Addr = 0x49BC00;
+	static constexpr uint32_t Op_Custom = 27;
+
+	inline static bool ShadowBound = false;
 
 	static void WriteCombiners(uint32_t stage)
 	{
@@ -1215,6 +1482,12 @@ class RestoreXboxShadows : public Hook
 
 		WriteCombiners(stage);
 		ShadowBound = true;
+
+		// The map is square, so a texel is longest along the longer side.
+		const float* projection = Module::exe_ptr<float>(ShadowProjectionParams_Addr);
+		const float texel = 2.0f * std::max(projection[2], projection[3]) / float(ShadowMapSize);
+		const float offset[4] = { 1.0f, 0.0f, 0.0f, Settings::ShadowNormalOffset.get() * texel };
+		device->SetVertexShaderConstantF(NormalOffset_Const, offset, 1);
 	}
 
 	inline static SafetyHookMid ClrShadow_hook = {};
@@ -1232,6 +1505,32 @@ class RestoreXboxShadows : public Hook
 		if (stage <= 3)
 			*Module::exe_ptr<uint32_t>(TextureMode_Addr + stage * 16) = 0;
 		*Module::exe_ptr<uint32_t>(ConstructShader_Addr) = 1;
+	}
+
+	// Draws are queued and run later through PutModel, which is where the shadow
+	// models under cars can be told apart, by the object id the entry carries.
+	// The flag set here gives the draw its own pixel shader in RebuildPixelShaders.
+	static constexpr int PutModel_Addr = 0x4700;
+	static constexpr int DrawEntry_ObjectId = 0x38;
+
+	inline static SafetyHookInline PutModel_hook = {};
+	static void __cdecl PutModel_dest(uint8_t* entry)
+	{
+		const bool blob = ShadowBound && entry && Settings::CarShadowBlobInShadow < 1.0f
+			&& ShadowBlobs::Objects.contains(*reinterpret_cast<uint32_t*>(entry + DrawEntry_ObjectId));
+		if (!blob)
+		{
+			PutModel_hook.ccall(entry);
+			return;
+		}
+
+		// psSetPixelShader runs for every material and only rebuilds when asked to.
+		uint32_t* constructShader = Module::exe_ptr<uint32_t>(ConstructShader_Addr);
+		ShadowBlobs::Drawing = true;
+		*constructShader = 1;
+		PutModel_hook.ccall(entry);
+		ShadowBlobs::Drawing = false;
+		*constructShader = 1;
 	}
 
 	// vs_1_1 instruction slots for one opcode, or -1 for one this doesn't know.
@@ -1267,6 +1566,7 @@ class RestoreXboxShadows : public Hook
 		uint32_t* tokens = Module::exe_ptr<uint32_t>(VsTokenBuffer_Addr);
 		size_t end = 0;
 		int slots = 0;
+		bool hasNormal = false;
 		for (size_t i = 1; i < VsTokenBuffer_Size;)
 		{
 			const uint32_t t = tokens[i];
@@ -1285,13 +1585,28 @@ class RestoreXboxShadows : public Hook
 			if (cost < 0)
 				return;
 			slots += cost;
+
+			// Shaders for models without normals never write r10, and reading an
+			// unwritten register fails validation.
+			const uint32_t opcode = t & 0xFFFF;
+			if (operands >= 2 && opcode != 0x1F && opcode != 0x51)
+			{
+				const uint32_t dst = tokens[i + 1];
+				if ((dst & 0x70001800) == 0 && (dst & 0x7FF) == 10)
+					hasNormal = true;
+			}
 			i += 1 + operands;
 		}
 
-		const uint32_t* effect = Module::exe_ptr<uint32_t>(Tex3Effect_Fragment_Addr) + 1;
-		size_t effectSize = 0;
-		while (effect[effectSize] != 0x0000FFFF)
-			effectSize++;
+		const uint32_t* effect = NormalOffsetEffect;
+		size_t effectSize = std::size(NormalOffsetEffect);
+		if (!hasNormal || slots + NormalOffsetEffect_Slots > VsMaxSlots)
+		{
+			effect = Module::exe_ptr<uint32_t>(Tex3Effect_Fragment_Addr) + 1;
+			effectSize = 0;
+			while (effect[effectSize] != 0x0000FFFF)
+				effectSize++;
+		}
 
 		if (!end || slots + 4 > VsMaxSlots || end + effectSize + 1 > VsTokenBuffer_Size)
 			return;
@@ -1301,6 +1616,12 @@ class RestoreXboxShadows : public Hook
 	}
 
 public:
+	// Whether the shadow map is restored and drawn this session.
+	static bool MapActive()
+	{
+		return Settings::RestoreXboxShadows && Settings::RestoreXboxShading && DepthTextureSupported;
+	}
+
 	std::string_view description() override
 	{
 		return "RestoreXboxShadows";
@@ -1308,7 +1629,8 @@ public:
 
 	void declare_settings() override
 	{
-		Settings::ShadowSlopeBias.hidden(true);
+		//Settings::ShadowSlopeBias.hidden(true);
+		//Settings::ShadowNormalOffset.hidden(true);
 		Settings::ShadowResolution.needs_restart();
 	}
 
@@ -1333,14 +1655,269 @@ public:
 		ShaderCombined_hook = safetyhook::create_mid(Module::exe_ptr(ShaderCombined_Addr), ShaderCombined_dest);
 		SetShadowProjection_hook = safetyhook::create_inline(Module::exe_ptr(SetShadowProjection_Addr), SetShadowProjection_dest);
 		SetDefaultRenderState_hook = safetyhook::create_inline(Module::exe_ptr(SetDefaultRenderState_Addr), SetDefaultRenderState_dest);
+		PutModel_hook = safetyhook::create_inline(Module::exe_ptr(PutModel_Addr), PutModel_dest);
+		ChangeMatAttribute_CullMode_hook = safetyhook::create_mid(Module::exe_ptr(ChangeMatAttribute_CullMode_Addr), ChangeMatAttribute_CullMode_dest);
 
 		return InitShadowProjection_hook && SetShadow_hook && ClrShadow_hook && ShaderCombined_hook
-			&& SetShadowProjection_hook && SetDefaultRenderState_hook;
+			&& SetShadowProjection_hook && SetDefaultRenderState_hook && PutModel_hook && ChangeMatAttribute_CullMode_hook;
 	}
 
 	static RestoreXboxShadows instance;
 };
 RestoreXboxShadows RestoreXboxShadows::instance;
+
+// Traffic and rival cars cast into the shadow map from a stand-in model, a rough
+// hull narrower than the car with no wheels, drawn 1.1 times its size. A car
+// receiving the shadow then compares its real surface against that hull's depth,
+// which runs a few centimetres in or out of it, so it shadows itself in bands no
+// bias can remove, and the wheels cast nothing. This draws the car's own body,
+// tyres and trailer into the map instead, the same models with the same matrices
+// as DispOthcarLod1 uses to display it.
+inline uintptr_t OthcarShadow_Ptr = 0;
+inline uintptr_t DispOthcarBodyTires_Ptr = 0;
+inline uintptr_t DispOthcarContainerTires_Ptr = 0;
+inline uintptr_t DispOthcarBodyParts_Ptr = 0;
+
+static __declspec(naked) void CallOthcarShadow(void* /*car*/)
+{
+	__asm
+	{
+		mov  eax, [esp + 4]
+		mov  ecx, OthcarShadow_Ptr
+		jmp  ecx
+	}
+}
+
+static __declspec(naked) void CallDispOthcarBodyTires(void* /*car*/, void* /*body*/)
+{
+	__asm
+	{
+		push esi
+		mov  eax, [esp + 8]
+		mov  esi, [esp + 12]
+		mov  ecx, DispOthcarBodyTires_Ptr
+		call ecx
+		pop  esi
+		ret
+	}
+}
+
+// The parts attached to the body, such as a lorry's roof; car in ebx, body in edi.
+static __declspec(naked) void CallDispOthcarBodyParts(void* /*car*/, void* /*body*/)
+{
+	__asm
+	{
+		push ebx
+		push edi
+		mov  ebx, [esp + 12]
+		mov  edi, [esp + 16]
+		mov  ecx, DispOthcarBodyParts_Ptr
+		call ecx
+		pop  edi
+		pop  ebx
+		ret
+	}
+}
+
+// Returns a float on the x87 stack that no caller reads.
+static __declspec(naked) void CallDispOthcarContainerTires(void* /*car*/, void* /*cont*/)
+{
+	__asm
+	{
+		push esi
+		mov  eax, [esp + 8]
+		mov  esi, [esp + 12]
+		mov  ecx, DispOthcarContainerTires_Ptr
+		call ecx
+		fstp st(0)
+		pop  esi
+		ret
+	}
+}
+
+namespace CarModelShadow
+{
+	// GameOthCar_Shadow's call to OthcarShadow, car in eax, made with the car's
+	// base matrix scaled by 1.1 on the stack.
+	constexpr int OthcarShadow_Call_Addr = 0xADBAF;
+	constexpr int OthcarShadow_Addr = 0xAD380;
+	constexpr int DispOthcarBodyTires_Addr = 0xAD530;
+	constexpr int DispOthcarContainerTires_Addr = 0xAD8F0;
+	constexpr int DispOthcarBodyParts_Addr = 0xAD720;
+	constexpr float StandInScale = 1.1f;
+
+	constexpr int GetOthcarInfoTable_Addr = 0x866C0;
+	constexpr int MxPushMatrix_Addr = 0x9EF0;
+	constexpr int MxPushMultiMatrix_Addr = 0x9FD0;
+	constexpr int MxMultiMatrix_Addr = 0xA220;
+	constexpr int MxScale_Addr = 0xA360;
+
+	// DispOthcar_DrawModel_mb and the body parts queue their models for after
+	// the scene unless the car is an opaque ghost, when they draw them straight
+	// away, as everything in the shadow pass is drawn.
+	constexpr int IsGhostCar_Addr = 0x442038;
+	constexpr int GhostTransparentFlag_Addr = 0x442040;
+
+	constexpr int Body_Model = 0;
+	constexpr int Cont_Model = 0;
+
+	inline void __cdecl Dest(EVWORK_CAR* car)
+	{
+		if (!Settings::CarShadowsFromModel)
+		{
+			CallOthcarShadow(car);
+			return;
+		}
+
+		auto getInfo = Module::fn_ptr<uint8_t* (__cdecl*)(int)>(GetOthcarInfoTable_Addr);
+		auto mxPushMatrix = Module::fn_ptr<void(__cdecl*)()>(MxPushMatrix_Addr);
+		auto mxPushMultiMatrix = Module::fn_ptr<void(__cdecl*)(const D3DMATRIX*)>(MxPushMultiMatrix_Addr);
+		auto mxMultiMatrix = Module::fn_ptr<void(__cdecl*)(const D3DMATRIX*)>(MxMultiMatrix_Addr);
+		auto mxScale = Module::fn_ptr<void(__cdecl*)(float, float, float)>(MxScale_Addr);
+
+		uint8_t* info = getInfo(car->car_kind_11);
+		auto* carModel = info ? *reinterpret_cast<uint8_t**>(info) : nullptr;
+		auto* lod0 = carModel ? *reinterpret_cast<uint8_t**>(carModel) : nullptr;
+		auto* body = lod0 ? reinterpret_cast<uint8_t**>(lod0)[0] : nullptr;
+		if (!body)
+		{
+			CallOthcarShadow(car);
+			return;
+		}
+		auto* cont = reinterpret_cast<uint8_t**>(lod0)[1];
+
+		mxScale(1.0f / StandInScale, 1.0f / StandInScale, 1.0f / StandInScale);
+
+		uint32_t* isGhost = Module::exe_ptr<uint32_t>(IsGhostCar_Addr);
+		uint32_t* ghostTransparent = Module::exe_ptr<uint32_t>(GhostTransparentFlag_Addr);
+		const uint32_t savedGhost = *isGhost;
+		const uint32_t savedTransparent = *ghostTransparent;
+		*isGhost = 1;
+		*ghostTransparent = 0;
+
+		mxPushMultiMatrix(&car->matrix_F0);
+		Game::DrawObject_Internal(*reinterpret_cast<int*>(body + Body_Model), 1, nullptr, 0, -1, 0);
+		CallDispOthcarBodyParts(car, body);
+		Game::mxPopMatrix();
+
+		CallDispOthcarBodyTires(car, body);
+		if (cont)
+		{
+			mxPushMatrix();
+			mxMultiMatrix(&car->mtx_C90);
+			Game::DrawObject_Internal(*reinterpret_cast<int*>(cont + Cont_Model), 1, nullptr, 0, -1, 0);
+			CallDispOthcarContainerTires(car, cont);
+			Game::mxPopMatrix();
+		}
+
+		*isGhost = savedGhost;
+		*ghostTransparent = savedTransparent;
+	}
+}
+
+static void __cdecl CarModelShadowDest(EVWORK_CAR* car)
+{
+	CarModelShadow::Dest(car);
+}
+
+// The player car shadows itself and the scene with stencil volumes built from a
+// low detail model, and has no shadow map caster. With the map restored it is
+// drawn into the map instead, by the same DispCarModel_Common that displays it,
+// called with the base matrix DispPlCar uses, and the volumes are skipped.
+namespace PlayerCarShadow
+{
+	// GamePlCar's event descriptor: init, ctrl, disp, then this empty shadow slot.
+	constexpr int GamePlCar_ShadowSlot_Addr = 0x19C17C;
+	constexpr int DispCarModel_Common_Addr = 0x69600;
+	constexpr int DrawShadowVolumeStencil_Addr = 0x22550;
+	constexpr int DrawShadowVolumeColor_Addr = 0x22740;
+	constexpr int DrawShadowVolumeStencil_Call1_Addr = 0x697E9;
+	constexpr int DrawShadowVolumeStencil_Call2_Addr = 0x698C6;
+	constexpr int DrawShadowVolumeColor_Call_Addr = 0x698D9;
+
+	inline bool Enabled()
+	{
+		return Settings::CarShadowsFromModelPlayer && RestoreXboxShadows::MapActive();
+	}
+
+	inline void __cdecl Shadow(EVWORK_CAR* car)
+	{
+		if (!car || !Enabled())
+			return;
+
+		// It also steps the retractable headlight animation, kept in field_2FC with
+		// its state in flags_4, which has to advance once a frame.
+		const auto savedFlags = car->flags_4;
+		const auto savedLampAngle = car->field_2FC;
+
+		auto dispCarModel = Module::fn_ptr<void(__cdecl*)(EVWORK_CAR*, int, int)>(DispCarModel_Common_Addr);
+		ShadowBlobs::CasterPass = true;
+		Game::mxPushLoadMatrix(&car->matrix_B0);
+		dispCarModel(car, car->car_kind_11, 0);
+		Game::mxPopMatrix();
+		ShadowBlobs::CasterPass = false;
+
+		car->flags_4 = savedFlags;
+		car->field_2FC = savedLampAngle;
+	}
+
+	inline void __cdecl DrawVolumeStencil(void* work, void* lightDirection)
+	{
+		if (!Enabled())
+			Module::fn_ptr<void(__cdecl*)(void*, void*)>(DrawShadowVolumeStencil_Addr)(work, lightDirection);
+	}
+
+	inline void __cdecl DrawVolumeColor(void* work)
+	{
+		if (!Enabled())
+			Module::fn_ptr<void(__cdecl*)(void*)>(DrawShadowVolumeColor_Addr)(work);
+	}
+}
+
+// Replaces the call to OthcarShadow, which takes the car in eax.
+static __declspec(naked) void CarModelShadowThunk()
+{
+	__asm
+	{
+		push eax
+		call CarModelShadowDest
+		add  esp, 4
+		ret
+	}
+}
+
+class CarShadowsFromModel : public Hook
+{
+public:
+	std::string_view description() override
+	{
+		return "CarShadowsFromModel";
+	}
+
+	bool apply() override
+	{
+		OthcarShadow_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(CarModelShadow::OthcarShadow_Addr));
+		DispOthcarBodyTires_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(CarModelShadow::DispOthcarBodyTires_Addr));
+		DispOthcarContainerTires_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(CarModelShadow::DispOthcarContainerTires_Addr));
+		DispOthcarBodyParts_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(CarModelShadow::DispOthcarBodyParts_Addr));
+		Memory::VP::InjectHook(Module::exe_ptr(CarModelShadow::OthcarShadow_Call_Addr), CarModelShadowThunk, Memory::HookType::Call);
+
+		auto* slot = Module::exe_ptr<uintptr_t>(PlayerCarShadow::GamePlCar_ShadowSlot_Addr);
+		if (*slot != 0)
+		{
+			spdlog::warn("CarShadowsFromModel: player car shadow slot already in use, player car keeps its stencil shadow");
+			return true;
+		}
+		Memory::VP::Patch(slot, reinterpret_cast<uintptr_t>(&PlayerCarShadow::Shadow));
+		Memory::VP::InjectHook(Module::exe_ptr(PlayerCarShadow::DrawShadowVolumeStencil_Call1_Addr), PlayerCarShadow::DrawVolumeStencil, Memory::HookType::Call);
+		Memory::VP::InjectHook(Module::exe_ptr(PlayerCarShadow::DrawShadowVolumeStencil_Call2_Addr), PlayerCarShadow::DrawVolumeStencil, Memory::HookType::Call);
+		Memory::VP::InjectHook(Module::exe_ptr(PlayerCarShadow::DrawShadowVolumeColor_Call_Addr), PlayerCarShadow::DrawVolumeColor, Memory::HookType::Call);
+		return true;
+	}
+
+	static CarShadowsFromModel instance;
+};
+CarShadowsFromModel CarShadowsFromModel::instance;
 
 // Restores the console sky glow, which PC port mostly included but was disabled
 // in the code due to various issues.
