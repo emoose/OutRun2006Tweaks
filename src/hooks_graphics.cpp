@@ -26,6 +26,8 @@ namespace Settings
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
 	Setting<bool> RestoreXboxShading{ "Graphics", "RestoreXboxShading", true,
 		"Restores shading the PC port dropped: car paint highlights, and the reflections and texture layers missing on traffic cars, rival cars and some course objects." };
+	Setting<bool> RestoreXboxShadows{ "Graphics", "RestoreXboxShadows", true,
+		"Restores the dynamic shadows the Xbox version casts from traffic cars, characters and props." };
 	Setting<bool> ForcePixelShader14{ "Graphics", "ForcePixelShader14", false,
 		"Builds the game's pixel shaders as ps_1_4, which it otherwise only does on AMD cards." };
 
@@ -530,6 +532,22 @@ class RebuildPixelShaders : public Hook
 
 	inline static std::set<std::pair<uint32_t, uint32_t>> LoggedMissing;
 
+	// The shadow map's combiner entries on stage 3, as RestoreXboxShadows sets them.
+	static constexpr uint32_t ShadowAdd_In = 0x01200B20;
+	static constexpr uint32_t ShadowAdd_Out = 0x00D00;
+	static constexpr uint32_t ShadowMul_In = 0x0C0D0000;
+	static constexpr uint32_t ShadowMul_Out = 0x000C0;
+
+	// The exposure alpha op RestoreSkyGlow gives a snippet: (r0.a >= 0.5) ? c7.a : 0.
+	static constexpr uint32_t ExposureOp_In = 0x10101230;
+	static constexpr uint32_t ExposureOp_Out = 0x04C00;
+
+	// r0 = r0 * 1 and r0.a kept, entries whose snippets are empty.
+	static constexpr uint32_t NoOpColor_In = 0x0C200000;
+	static constexpr uint32_t NoOpColor_Out = 0x000C0;
+	static constexpr uint32_t NoOpAlpha_In = 0x1C301010;
+	static constexpr uint32_t NoOpAlpha_Out = 0x000C0;
+
 	static bool AppendOp(std::vector<uint32_t>& out, int tableAddr, int rows, uint32_t key, uint32_t key2, bool ps14)
 	{
 		auto tryKey = [&](uint32_t k, uint32_t stage)
@@ -559,6 +577,29 @@ class RebuildPixelShaders : public Hook
 	// Whether any instruction in tokens[from..] writes temp register n. Snippets
 	// hold no comments or defs, so every instruction is an opcode, a destination
 	// and its sources.
+	// Start of the last instruction in a token stream, or npos for an opcode this
+	// doesn't know the length of.
+	static size_t LastInstructionStart(const std::vector<uint32_t>& tokens, bool ps14)
+	{
+		size_t last = std::string::npos;
+		for (size_t i = 1; i < tokens.size();)
+		{
+			size_t length;
+			switch (tokens[i] & 0xFFFF)
+			{
+			case 0x51: length = 6; break;                                        // def
+			case 0x42: length = ps14 ? 3 : 2; break;                             // tex / texld
+			case 0x01: length = 3; break;                                        // mov
+			case 0x02: case 0x03: case 0x05: case 0x08: case 0x09: length = 4; break; // add sub mul dp3 dp4
+			case 0x04: case 0x12: case 0x50: case 0x53: length = 5; break;       // mad lrp cnd cmp
+			default: return std::string::npos;
+			}
+			last = i;
+			i += length;
+		}
+		return last;
+	}
+
 	static bool WritesTemp(const std::vector<uint32_t>& tokens, size_t from, uint32_t n)
 	{
 		for (size_t i = from; i < tokens.size();)
@@ -652,8 +693,12 @@ class RebuildPixelShaders : public Hook
 		return token;
 	}
 
+	// What v1 holds for the rest of the shader: the vertex specular as it came in,
+	// the stand-in register, or nothing, which costs no instruction at all.
+	enum class V1State { Vertex, StandIn, Zero };
+
 	// One entry writing v1: AB only, CD and the sum discarded.
-	static bool EmitV1Entry(std::vector<uint32_t>& out, uint32_t in, uint32_t outWord, bool ps14, uint32_t standIn, bool standInLive)
+	static bool EmitV1Entry(std::vector<uint32_t>& out, uint32_t in, uint32_t outWord, bool ps14, uint32_t standIn, V1State& state)
 	{
 		if ((in & 0xFFFF) != 0 || (outWord & 0xF0F) != 0)
 			return false;
@@ -666,29 +711,32 @@ class RebuildPixelShaders : public Hook
 		case 0x20: shift = 2; break; // _x4
 		default: return false;
 		}
-		const uint32_t dst = 0x800F0000 | (shift << 24) | standIn;
 
 		const uint32_t a = in >> 24;
 		const uint32_t b = (in >> 16) & 0xFF;
-		if ((a & 0xF) == CombinerReg_Zero || (b & 0xF) == CombinerReg_Zero)
+		auto isZero = [](uint32_t operand) { return (operand & 0xF) == CombinerReg_Zero && (operand & 0xE0) == 0; };
+		auto readsV1 = [](uint32_t operand) { return (operand & 0xF) == CombinerReg_V1; };
+		// An inverted zero would be 1 instead.
+		if (((a & 0xF) == CombinerReg_Zero && !isZero(a)) || ((b & 0xF) == CombinerReg_Zero && !isZero(b)))
+			return false;
+
+		if (isZero(a) || isZero(b) || (state == V1State::Zero && (readsV1(a) || readsV1(b))))
 		{
-			// Zero register times anything; an inverted zero would be 1 instead.
-			if (((a & 0xF) == CombinerReg_Zero && (a & 0xE0) != 0) || ((b & 0xF) == CombinerReg_Zero && (b & 0xE0) != 0))
-				return false;
-			out.insert(out.end(), { 0x00000003, 0x800F0000 | standIn, V1Source, V1Source }); // sub: v1 - v1
+			state = V1State::Zero;
 			return true;
 		}
 
-		const uint32_t srcA = Operand(a, ps14, standIn, standInLive);
-		const uint32_t srcB = Operand(b, ps14, standIn, standInLive);
+		const uint32_t srcA = Operand(a, ps14, standIn, state == V1State::StandIn);
+		const uint32_t srcB = Operand(b, ps14, standIn, state == V1State::StandIn);
 		if (!srcA || !srcB)
 			return false;
 
-		out.insert(out.end(), { 0x00000005, dst, srcA, srcB }); // mul
+		out.insert(out.end(), { 0x00000005, 0x800F0000 | (shift << 24) | standIn, srcA, srcB }); // mul
+		state = V1State::StandIn;
 		return true;
 	}
 
-	static bool BuildTokens(std::vector<uint32_t>& out, bool emulateV1)
+	static bool BuildTokens(std::vector<uint32_t>& out, bool emulateV1, bool includeShadow)
 	{
 		const bool ps14 = *Module::exe_ptr<uint8_t>(UsePs14_Addr) != 0;
 		const uint32_t standIn = ps14 ? 5 : 1;
@@ -700,8 +748,17 @@ class RebuildPixelShaders : public Hook
 			for (const uint32_t* t = Module::exe_ptr<uint32_t>(Ps11Prelude_Addr); *t != EndToken; t++)
 				out.push_back(*t);
 
+		const size_t baseStart = out.size();
 		if (!AppendBaseProgram(out, ps14))
 			return false;
+
+		// Stage 3 only ever holds the projected scene effects, the shadow map and the
+		// headlight. ps_1_1 divides by w from the stage's texture transform flags;
+		// ps_1_4 ignores those and wants the divide on the load itself.
+		if (ps14)
+			for (size_t t = baseStart; t + 2 < out.size(); t++)
+				if (out[t] == 0x00000042 && out[t + 1] == 0x800F0003 && out[t + 2] == 0xB0E40003)
+					out[t + 2] = 0xBAF40003; // texld r3, t3_dw.xyw
 
 		const uint32_t* alphaIn = Module::exe_ptr<uint32_t>(PsdAlphaIn_Addr);
 		const uint32_t* alphaOut = Module::exe_ptr<uint32_t>(PsdAlphaOut_Addr);
@@ -709,19 +766,50 @@ class RebuildPixelShaders : public Hook
 		const uint32_t* rgbOut = Module::exe_ptr<uint32_t>(PsdRgbOut_Addr);
 		const uint32_t count = std::min<uint32_t>(*Module::exe_ptr<uint32_t>(PsdCount_Addr) & 0xF, MaxEntries);
 
-		bool standInLive = false;
+		V1State v1 = V1State::Vertex;
+		bool shadowFactorLive = false;
 		for (uint32_t i = 0; i < count; i++)
 		{
 			if ((rgbOut[i] & 0xF0) == (CombinerReg_V1 << 4))
 			{
 				if (!emulateV1)
 					continue;
-				if (!EmitV1Entry(out, rgbIn[i], rgbOut[i], ps14, standIn, standInLive))
+				if (!EmitV1Entry(out, rgbIn[i], rgbOut[i], ps14, standIn, v1))
 					return false;
-				standInLive = true;
 				continue;
 			}
 
+			// The shadow map's stage: r1 = shadow colour + t3, then r0 *= r1. The factor
+			// is kept in the stage's own texture register instead, leaving r1 to the
+			// specular stand-in, and clamped as the console's combiners clamp every
+			// result; unclamped, lit surfaces come out 1.6 times as bright.
+			if (rgbIn[i] == ShadowAdd_In && rgbOut[i] == ShadowAdd_Out)
+			{
+				if (!includeShadow)
+					continue;
+				if (ps14)
+					out.insert(out.end(), { 0x00000002, 0x80170003, 0xA0E40006, 0x80E40003 }); // add_sat r3.xyz, c6, r3
+				else
+					out.insert(out.end(), { 0x00000002, 0xB0170003, 0xA0E40006, 0xB0E40003 }); // add_sat t3.xyz, c6, t3
+				shadowFactorLive = true;
+				continue; // its alpha half, r1.a, is never read
+			}
+			if (rgbIn[i] == ShadowMul_In && rgbOut[i] == ShadowMul_Out && !includeShadow)
+				continue;
+			if (shadowFactorLive && rgbIn[i] == ShadowMul_In && rgbOut[i] == ShadowMul_Out)
+			{
+				if (ps14)
+					out.insert(out.end(), { 0x00000005, 0x80070004, 0x80E40004, 0x80E40003 }); // mul r4.xyz, r4, r3
+				else
+					out.insert(out.end(), { 0x00000005, 0x80070000, 0x80E40000, 0xB0E40003 }); // mul r0.xyz, r0, t3
+				if (!AppendOp(out, ps14 ? AlphaOp_ps14_Addr : AlphaOp_ps11_Addr, AlphaOpRows, alphaIn[i], alphaOut[i], ps14))
+					LogMissing("alpha", alphaIn[i], alphaOut[i]);
+				continue;
+			}
+
+			// Checked after the shadow entries, which name r1 in their keys but are
+			// emitted without it.
+			const bool standInLive = v1 == V1State::StandIn;
 			if (standInLive && (ByteUsesR1(rgbIn[i]) || OutputUsesR1(rgbOut[i])
 				|| ByteUsesR1(alphaIn[i]) || OutputUsesR1(alphaOut[i])))
 				return false;
@@ -729,8 +817,20 @@ class RebuildPixelShaders : public Hook
 			const size_t entryStart = out.size();
 			if (!AppendOp(out, ps14 ? ColorOp_ps14_Addr : ColorOp_ps11_Addr, ColorOpRows, rgbIn[i], rgbOut[i], ps14))
 				LogMissing("colour", rgbIn[i], rgbOut[i]);
+
+			// The exposure write is one alpha-only instruction, and its stage has no
+			// colour op, so it pairs with the colour instruction before it: one slot
+			// fewer, which is what lets a reflective paint keep its specular and the
+			// shadow together.
+			const bool exposure = alphaIn[i] == ExposureOp_In && alphaOut[i] == ExposureOp_Out;
+			const size_t previous = exposure ? LastInstructionStart(out, ps14) : std::string::npos;
+			const size_t alphaStart = out.size();
 			if (!AppendOp(out, ps14 ? AlphaOp_ps14_Addr : AlphaOp_ps11_Addr, AlphaOpRows, alphaIn[i], alphaOut[i], ps14))
 				LogMissing("alpha", alphaIn[i], alphaOut[i]);
+			if (previous != std::string::npos && out.size() == alphaStart + 5 && (out[alphaStart] & 0xFFFF) == 0x50
+				&& !(out[previous] & 0x40000000) && (out[previous] & 0xFFFF) != 0x42 && (out[previous] & 0xFFFF) != 0x51
+				&& ((out[previous + 1] >> 16) & 0xF) == 0x7)
+				out[alphaStart] |= 0x40000000;
 
 			// The stand-in shares a register with combiner r1, so a snippet using r1
 			// as scratch would overwrite it.
@@ -738,10 +838,83 @@ class RebuildPixelShaders : public Hook
 				return false;
 		}
 
-		for (const uint32_t* t = Module::exe_ptr<uint32_t>(ps14 ? Tail_ps14_Addr : Tail_ps11_Addr); *t != EndToken; t++)
-			out.push_back(standInLive && *t == V1Source ? (0x80E40000 | standIn) : *t);
+		// The tail adds v1: from the stand-in, or not at all when it was zeroed, the
+		// add then becoming a mov of the other source.
+		const uint32_t* tail = Module::exe_ptr<uint32_t>(ps14 ? Tail_ps14_Addr : Tail_ps11_Addr);
+		for (size_t t = 0; tail[t] != EndToken; t++)
+		{
+			if (v1 == V1State::Zero && tail[t] == 0x00000002 && tail[t + 3] == V1Source)
+			{
+				out.insert(out.end(), { 0x00000001, tail[t + 1], tail[t + 2] });
+				t += 3;
+				continue;
+			}
+			out.push_back(v1 == V1State::StandIn && tail[t] == V1Source ? (0x80E40000 | standIn) : tail[t]);
+		}
 		out.push_back(EndToken);
 		return true;
+	}
+
+	inline static std::set<std::string> LoggedFailures;
+
+	// Once per combiner setup: what it held and the assembler's answer.
+	static void LogFailedShader(const std::string& key, HRESULT hr, const std::vector<uint32_t>& tokens)
+	{
+		if (!LoggedFailures.insert(key).second)
+			return;
+
+		const uint32_t* rgbIn = Module::exe_ptr<uint32_t>(PsdRgbIn_Addr);
+		const uint32_t* rgbOut = Module::exe_ptr<uint32_t>(PsdRgbOut_Addr);
+		const uint32_t* alphaIn = Module::exe_ptr<uint32_t>(PsdAlphaIn_Addr);
+		const uint32_t* alphaOut = Module::exe_ptr<uint32_t>(PsdAlphaOut_Addr);
+		const uint32_t count = std::min<uint32_t>(*Module::exe_ptr<uint32_t>(PsdCount_Addr) & 0xF, MaxEntries);
+
+		std::string entries;
+		for (uint32_t i = 0; i < count; i++)
+			entries += std::format(" {:08X}/{:05X}:{:08X}/{:05X}", rgbIn[i], rgbOut[i], alphaIn[i], alphaOut[i]);
+		std::string dump;
+		for (uint32_t t : tokens)
+			dump += std::format(" {:08X}", t);
+
+		spdlog::warn("RebuildPixelShaders: full shader failed (hr {:08X}), modes {:X}, entries{}", uint32_t(hr),
+			*Module::exe_ptr<uint32_t>(PsdTextureModes_Addr), entries);
+		spdlog::warn("RebuildPixelShaders: tokens{}", dump);
+	}
+
+	// The game's builder, with any shadow entries swapped for the do-nothing ones
+	// for the one build.
+	static IDirect3DPixelShader9* BuildWithoutShadow()
+	{
+		uint32_t* rgbIn = Module::exe_ptr<uint32_t>(PsdRgbIn_Addr);
+		uint32_t* rgbOut = Module::exe_ptr<uint32_t>(PsdRgbOut_Addr);
+		uint32_t* alphaIn = Module::exe_ptr<uint32_t>(PsdAlphaIn_Addr);
+		uint32_t* alphaOut = Module::exe_ptr<uint32_t>(PsdAlphaOut_Addr);
+
+		struct Saved { uint32_t i, rgbIn, rgbOut, alphaIn, alphaOut; };
+		std::vector<Saved> saved;
+		for (uint32_t i = 0; i < 9; i++)
+		{
+			const bool shadowEntry = (rgbIn[i] == ShadowAdd_In && rgbOut[i] == ShadowAdd_Out)
+				|| (rgbIn[i] == ShadowMul_In && rgbOut[i] == ShadowMul_Out);
+			if (!shadowEntry)
+				continue;
+			saved.push_back({ i, rgbIn[i], rgbOut[i], alphaIn[i], alphaOut[i] });
+			rgbIn[i] = NoOpColor_In;
+			rgbOut[i] = NoOpColor_Out;
+			alphaIn[i] = NoOpAlpha_In;
+			alphaOut[i] = NoOpAlpha_Out;
+		}
+
+		IDirect3DPixelShader9* shader = BuildPixelShader_hook.ccall<IDirect3DPixelShader9*>();
+
+		for (const auto& e : saved)
+		{
+			rgbIn[e.i] = e.rgbIn;
+			rgbOut[e.i] = e.rgbOut;
+			alphaIn[e.i] = e.alphaIn;
+			alphaOut[e.i] = e.alphaOut;
+		}
+		return shader;
 	}
 
 	// The game keys its own cache on a CRC of st_psd; this keys on st_psd itself,
@@ -769,20 +942,32 @@ class RebuildPixelShaders : public Hook
 			return it->second;
 		}
 
+		// A shader can run past the eight arithmetic slots ps_1_x allows. The shadow
+		// goes first: the specular entries include the ones that switch a highlight
+		// off, and losing those shows more than a missing shadow does. The game's own
+		// builder is the last resort, and is never handed the shadow, which it would
+		// add unclamped.
+		static constexpr struct { bool specular, shadow; } Attempts[] =
+			{ { true, true }, { true, false }, { false, true }, { false, false } };
+
 		std::vector<uint32_t> tokens;
 		IDirect3DPixelShader9* shader = nullptr;
-
-		if (BuildTokens(tokens, true) && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens.data()), &shader)))
+		for (size_t a = 0; a < std::size(Attempts); a++)
 		{
+			HRESULT hr = E_FAIL;
+			if (BuildTokens(tokens, Attempts[a].specular, Attempts[a].shadow))
+				hr = device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens.data()), &shader);
+			if (SUCCEEDED(hr))
+				break;
 			shader = nullptr;
-			spdlog::warn("RebuildPixelShaders: shader with specular entries failed to assemble, built without them");
+			if (a == 0)
+				LogFailedShader(key, hr, tokens);
 		}
 
-		if (!shader && BuildTokens(tokens, false) && FAILED(device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens.data()), &shader)))
+		if (!shader)
 		{
-			shader = nullptr;
 			spdlog::warn("RebuildPixelShaders: shader failed to assemble, falling back to the game's builder");
-			return BuildPixelShader_hook.ccall<IDirect3DPixelShader9*>();
+			return BuildWithoutShadow();
 		}
 
 		ShaderCache.emplace(std::move(key), shader);
@@ -827,6 +1012,344 @@ public:
 	static RebuildPixelShaders instance;
 };
 RebuildPixelShaders RebuildPixelShaders::instance;
+
+// vsSetTextureTransformFlags is __usercall: the stage on the stack, the flags in eax.
+static uintptr_t VsSetTextureTransformFlags_Ptr = 0;
+static __declspec(naked) void CallVsSetTextureTransformFlags(uint32_t /*stage*/, uint32_t /*flags*/)
+{
+	__asm
+	{
+		push ebp
+		mov  ebp, esp
+		push ebx
+		push esi
+		push edi
+		mov  eax, [ebp + 12]
+		push dword ptr [ebp + 8]
+		mov  ecx, VsSetTextureTransformFlags_Ptr
+		call ecx
+		add  esp, 4
+		pop  edi
+		pop  esi
+		pop  ebx
+		mov  esp, ebp
+		pop  ebp
+		ret
+	}
+}
+
+// The console casts a shadow map from the traffic cars, the characters and the
+// physics props. In scene 2 SetShadowProjection draws them, depth only, from the
+// sun, into a 512 square target centred on the player car; in scenes 5 to 8
+// SetShadow projects that map onto everything drawn through texture stage 3, using
+// the NV2A's depth compare: lit where the map is further than the fragment, and
+// shadow colour + compare, clamped, multiplying the result. The player car has its
+// own stencil volume shadow and is not in the map.
+//
+// The PC port still draws the map every frame, but into a depth surface, which
+// D3D9 cannot sample, so SetShadow_mb keeps the matrix and the colour and binds
+// nothing. Four things restore it:
+//  - the depth target becomes a D24S8 texture, which drivers with hardware shadow
+//    maps sample as a filtered compare against the projected depth;
+//  - the bias that maps light space to the map is in the console's units, texels
+//    and 24 bit depth, where D3D9 wants 0 to 1;
+//  - combined vertex shaders get the Tex3Effect fragment, the projected stage 3
+//    coordinate the console adds while a scene effect is on, which the PC
+//    shader combiner never includes;
+//  - SetShadow_mb gets the rest of the console's setup: the texture, border
+//    sampling, projected camera space coordinates and the combiner entries.
+class RestoreXboxShadows : public Hook
+{
+	static constexpr int InitShadowProjection_Addr = 0x227C0;
+	static constexpr int ShadowDepthSurface_Addr = 0x55AFCC;
+	static constexpr int ShadowMapSize = 512;
+
+	static constexpr int SetShadow_End_Addr = 0xC48B; // ebx: stage
+	static constexpr int ClrShadow_End_Addr = 0xC545; // esi: stage
+
+	// SetShadow_mb's light space to map bias, as the immediates it stores.
+	static constexpr int ShadowBias_ScaleX_Addr = 0xC27B;
+	static constexpr int ShadowBias_ScaleY_Addr = 0xC283;
+	static constexpr int ShadowBias_ScaleZ_Addr = 0xC28B;
+	static constexpr int ShadowBias_OffsetX_Addr = 0xC293;
+	static constexpr int ShadowBias_OffsetY_Addr = 0xC29B;
+
+	static constexpr int VsSetTextureTransformFlags_Addr = 0x11230;
+	static constexpr int TexCoordSource_Addr = 0x55DED4;   // per stage
+	static constexpr uint32_t TexCoordSource_CameraSpacePosition = 0x20000;
+	static constexpr uint32_t TextureTransform_Projected4 = 0x104;
+
+	static constexpr int TextureMode_Addr = 0x49B5FC;      // per stage, 16 bytes apart
+	static constexpr int CombinerStage_Addr = 0x49B638;    // per stage, 0x128 bytes apart
+	static constexpr int CombinerStage_Size = 0x128;
+	static constexpr int TextureColorOp_Addr = 0x49B5E4;
+	static constexpr int TextureAlphaOp_Addr = 0x49BD30;
+	static constexpr int ConstructShader_Addr = 0x49BC00;
+	static constexpr uint32_t Op_Custom = 27;
+
+	// After Sumo_ShaderCombine has filled the vertex shader token buffer.
+	static constexpr int ShaderCombined_Addr = 0xFE6F;
+	static constexpr int VsTokenBuffer_Addr = 0x58AFE0;
+	static constexpr size_t VsTokenBuffer_Size = 0x904 / 4;
+	static constexpr int Tex3Effect_Fragment_Addr = 0x2215B8;
+	static constexpr int VsMaxSlots = 128; // vs_1_1
+
+	inline static bool DepthTextureSupported = false;
+	inline static bool ShadowBound = false;
+
+	static IDirect3DTexture9* ShadowDepthTexture()
+	{
+		auto* surface = *Module::exe_ptr<IDirect3DSurface9*>(ShadowDepthSurface_Addr);
+		IDirect3DTexture9* texture = nullptr;
+		if (surface)
+			surface->GetContainer(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&texture));
+		return texture;
+	}
+
+	inline static SafetyHookInline InitShadowProjection_hook = {};
+	static void __stdcall InitShadowProjection_dest()
+	{
+		InitShadowProjection_hook.stdcall();
+
+		IDirect3DDevice9* device = Game::D3DDevice();
+		if (!device)
+			return;
+
+		IDirect3D9* d3d = nullptr;
+		D3DDEVICE_CREATION_PARAMETERS params = {};
+		D3DDISPLAYMODE mode = {};
+		DepthTextureSupported = SUCCEEDED(device->GetDirect3D(&d3d)) && SUCCEEDED(device->GetCreationParameters(&params))
+			&& SUCCEEDED(device->GetDisplayMode(0, &mode))
+			&& SUCCEEDED(d3d->CheckDeviceFormat(params.AdapterOrdinal, params.DeviceType, mode.Format,
+				D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_TEXTURE, D3DFMT_D24S8));
+		if (d3d)
+			d3d->Release();
+
+		if (!DepthTextureSupported)
+		{
+			spdlog::info("RestoreXboxShadows: driver can't sample a D24S8 depth texture, shadow map left unused");
+			return;
+		}
+
+		IDirect3DTexture9* texture = nullptr;
+		IDirect3DSurface9* surface = nullptr;
+		if (FAILED(device->CreateTexture(ShadowMapSize, ShadowMapSize, 1, D3DUSAGE_DEPTHSTENCIL, D3DFMT_D24S8,
+			D3DPOOL_DEFAULT, &texture, nullptr)) || FAILED(texture->GetSurfaceLevel(0, &surface)))
+		{
+			if (texture)
+				texture->Release();
+			DepthTextureSupported = false;
+			spdlog::warn("RestoreXboxShadows: couldn't create the shadow map texture");
+			return;
+		}
+
+		// The surface keeps its texture alive, and the game releases the surface
+		// along with its other temporaries.
+		texture->Release();
+
+		auto** depth = Module::exe_ptr<IDirect3DSurface9*>(ShadowDepthSurface_Addr);
+		if (*depth)
+			(*depth)->Release();
+		*depth = surface;
+	}
+
+	// The console draws the casters with polygon offset on, factor 0.5 and no
+	// constant part. SetShadowProjection keeps the same two numbers in variables
+	// nothing reads, so every caster lands exactly at its own depth, and anything
+	// that both casts and receives, the traffic cars, shadows itself in stripes.
+	static constexpr int SetShadowProjection_Addr = 0x22820;
+	static constexpr int SetDefaultRenderState_Addr = 0x8880;
+	static constexpr float ShadowSlopeBias = 0.5f;
+
+	inline static SafetyHookInline SetShadowProjection_hook = {};
+	static HRESULT __cdecl SetShadowProjection_dest(void* work, uint32_t flags)
+	{
+		const HRESULT result = SetShadowProjection_hook.ccall<HRESULT>(work, flags);
+		if (Settings::RestoreXboxShadows && DepthTextureSupported)
+			if (IDirect3DDevice9* device = Game::D3DDevice())
+				device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, std::bit_cast<DWORD>(ShadowSlopeBias));
+		return result;
+	}
+
+	// Called when the shadow pass ends, among other places; nothing else uses a
+	// slope bias.
+	inline static SafetyHookInline SetDefaultRenderState_hook = {};
+	static void __cdecl SetDefaultRenderState_dest()
+	{
+		SetDefaultRenderState_hook.ccall();
+		if (IDirect3DDevice9* device = Game::D3DDevice())
+			device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
+	}
+
+	static void WriteCombiners(uint32_t stage)
+	{
+		uint8_t* block = Module::exe_ptr<uint8_t>(CombinerStage_Addr) + stage * CombinerStage_Size;
+		auto* counts = reinterpret_cast<uint32_t*>(block);
+		auto* entries = reinterpret_cast<uint32_t*>(block + 8); // 8 dwords per entry: rgb in, out, alpha in, out, ...
+
+		// r1 = c0 + t, r1.a = c0.a + t.a, then r0 *= r1, r0.a kept
+		counts[0] = 2;
+		counts[1] = 1;
+		entries[0] = ((stage + 8) << 8) | 0x01200020;
+		entries[1] = 0xD00;
+		entries[2] = ((stage + 8) << 8) | 0x11301030;
+		entries[3] = 0xD00;
+		entries[8] = 0x0C0D0000;
+		entries[9] = 0x0C0;
+
+		Module::exe_ptr<uint32_t>(TextureColorOp_Addr)[stage] = Op_Custom;
+		Module::exe_ptr<uint32_t>(TextureAlphaOp_Addr)[stage] = Op_Custom;
+		*Module::exe_ptr<uint32_t>(TextureMode_Addr + stage * 16) = 1;
+		*Module::exe_ptr<uint32_t>(ConstructShader_Addr) = 1;
+	}
+
+	inline static SafetyHookMid SetShadow_hook = {};
+	static void SetShadow_dest(safetyhook::Context& ctx)
+	{
+		// The game's own shader builder adds the shadow colour unclamped and loads
+		// the map without the divide on ps_1_4, so this only binds it for
+		// RebuildPixelShaders to assemble.
+		const uint32_t stage = ctx.ebx;
+		IDirect3DDevice9* device = Game::D3DDevice();
+		if (!Settings::RestoreXboxShadows || !Settings::RestoreXboxShading || !DepthTextureSupported || !device || stage > 3)
+			return;
+
+		IDirect3DTexture9* texture = ShadowDepthTexture();
+		if (!texture)
+			return;
+		device->SetTexture(stage, texture);
+		texture->Release();
+
+		// Outside the map is lit, as the console's white border colour gives.
+		device->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER);
+		device->SetSamplerState(stage, D3DSAMP_ADDRESSV, D3DTADDRESS_BORDER);
+		device->SetSamplerState(stage, D3DSAMP_BORDERCOLOR, 0xFFFFFFFF);
+		device->SetSamplerState(stage, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+		device->SetSamplerState(stage, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+		device->SetSamplerState(stage, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+		device->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_COUNT4 | D3DTTFF_PROJECTED);
+
+		Module::exe_ptr<uint32_t>(TexCoordSource_Addr)[stage] = TexCoordSource_CameraSpacePosition;
+		CallVsSetTextureTransformFlags(stage, TextureTransform_Projected4);
+
+		WriteCombiners(stage);
+		ShadowBound = true;
+	}
+
+	inline static SafetyHookMid ClrShadow_hook = {};
+	static void ClrShadow_dest(safetyhook::Context& ctx)
+	{
+		if (!ShadowBound)
+			return;
+		ShadowBound = false;
+
+		// ClrShadow_mb has already unbound the texture and reset the ops and the
+		// coordinate source.
+		const uint32_t stage = ctx.esi;
+		if (IDirect3DDevice9* device = Game::D3DDevice(); device && stage <= 3)
+			device->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+		if (stage <= 3)
+			*Module::exe_ptr<uint32_t>(TextureMode_Addr + stage * 16) = 0;
+		*Module::exe_ptr<uint32_t>(ConstructShader_Addr) = 1;
+	}
+
+	// vs_1_1 instruction slots for one opcode, or -1 for one this doesn't know.
+	static int VsSlots(uint32_t opcode, int& operands)
+	{
+		switch (opcode)
+		{
+		case 0x00: operands = 0; return 1;  // nop
+		case 0x01: case 0x06: case 0x07: case 0x13: case 0x2E:
+			operands = 2; return opcode == 0x13 ? 3 : 1; // mov rcp rsq frc mova
+		case 0x0E: case 0x0F: operands = 2; return 10;   // exp log
+		case 0x10: case 0x4E: case 0x4F: operands = 2; return 1; // lit expp logp
+		case 0x02: case 0x03: case 0x05: case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x11:
+			operands = 3; return 1;  // add sub mul dp3 dp4 min max slt sge dst
+		case 0x04: case 0x12: operands = 4; return 1; // mad lrp
+		case 0x14: operands = 3; return 4;  // m4x4
+		case 0x15: operands = 3; return 3;  // m4x3
+		case 0x16: operands = 3; return 4;  // m3x4
+		case 0x17: operands = 3; return 3;  // m3x3
+		case 0x18: operands = 3; return 2;  // m3x2
+		case 0x1F: operands = 2; return 0;  // dcl
+		case 0x51: operands = 5; return 0;  // def
+		default: return -1;
+		}
+	}
+
+	inline static SafetyHookMid ShaderCombined_hook = {};
+	static void ShaderCombined_dest(safetyhook::Context& ctx)
+	{
+		if (!Settings::RestoreXboxShadows || !DepthTextureSupported)
+			return;
+
+		uint32_t* tokens = Module::exe_ptr<uint32_t>(VsTokenBuffer_Addr);
+		size_t end = 0;
+		int slots = 0;
+		for (size_t i = 1; i < VsTokenBuffer_Size;)
+		{
+			const uint32_t t = tokens[i];
+			if (t == 0x0000FFFF)
+			{
+				end = i;
+				break;
+			}
+			if ((t & 0xFFFF) == 0xFFFE)
+			{
+				i += 1 + ((t >> 16) & 0x7FFF);
+				continue;
+			}
+			int operands;
+			const int cost = VsSlots(t & 0xFFFF, operands);
+			if (cost < 0)
+				return;
+			slots += cost;
+			i += 1 + operands;
+		}
+
+		const uint32_t* effect = Module::exe_ptr<uint32_t>(Tex3Effect_Fragment_Addr) + 1;
+		size_t effectSize = 0;
+		while (effect[effectSize] != 0x0000FFFF)
+			effectSize++;
+
+		if (!end || slots + 4 > VsMaxSlots || end + effectSize + 1 > VsTokenBuffer_Size)
+			return;
+
+		std::copy(effect, effect + effectSize, tokens + end);
+		tokens[end + effectSize] = 0x0000FFFF;
+	}
+
+public:
+	std::string_view description() override
+	{
+		return "RestoreXboxShadows";
+	}
+
+	bool apply() override
+	{
+		// Light space -1..1 to 0..1 with the half texel offset, and depth left 0..1.
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_ScaleX_Addr), 0.5f);
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_ScaleY_Addr), -0.5f);
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_ScaleZ_Addr), 1.0f);
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_OffsetX_Addr), 0.5f + 0.5f / ShadowMapSize);
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_OffsetY_Addr), 0.5f + 0.5f / ShadowMapSize);
+
+		VsSetTextureTransformFlags_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(VsSetTextureTransformFlags_Addr));
+
+		InitShadowProjection_hook = safetyhook::create_inline(Module::exe_ptr(InitShadowProjection_Addr), InitShadowProjection_dest);
+		SetShadow_hook = safetyhook::create_mid(Module::exe_ptr(SetShadow_End_Addr), SetShadow_dest);
+		ClrShadow_hook = safetyhook::create_mid(Module::exe_ptr(ClrShadow_End_Addr), ClrShadow_dest);
+		ShaderCombined_hook = safetyhook::create_mid(Module::exe_ptr(ShaderCombined_Addr), ShaderCombined_dest);
+		SetShadowProjection_hook = safetyhook::create_inline(Module::exe_ptr(SetShadowProjection_Addr), SetShadowProjection_dest);
+		SetDefaultRenderState_hook = safetyhook::create_inline(Module::exe_ptr(SetDefaultRenderState_Addr), SetDefaultRenderState_dest);
+
+		return InitShadowProjection_hook && SetShadow_hook && ClrShadow_hook && ShaderCombined_hook
+			&& SetShadowProjection_hook && SetDefaultRenderState_hook;
+	}
+
+	static RestoreXboxShadows instance;
+};
+RestoreXboxShadows RestoreXboxShadows::instance;
 
 // Restores the console sky glow, which PC port mostly included but was disabled
 // in the code due to various issues.
