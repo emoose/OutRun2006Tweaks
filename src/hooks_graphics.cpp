@@ -26,10 +26,11 @@ namespace Settings
 		"Restores the HDR effect from the Xbox releases, brightening up most areas of the game." };
 	Setting<bool> RestoreXboxShading{ "Graphics", "RestoreXboxShading", true,
 		"Restores shading the PC port dropped: car paint highlights, and the reflections and texture layers missing on traffic cars, rival cars and some course objects." };
-	Setting<bool> RestoreXboxShadows{ "Graphics", "RestoreXboxShadows", true,
-		"Restores the dynamic shadows the Xbox version casts from traffic cars, characters and props." };
 	Setting<bool> RestoreXboxSpecular{ "Graphics", "RestoreXboxSpecular", true,
 		"Part of RestoreXboxShading: the masked and tinted specular on car paint and reflective surfaces." };
+
+	Setting<bool> RestoreXboxShadows{ "Graphics", "RestoreXboxShadows", true,
+		"Restores the dynamic shadows the Xbox version casts from traffic cars, characters and props." };
 	Setting<int> ShadowResolution{ "Graphics", "ShadowResolution", 2048,
 		"Resolution of the restored car shadows; the Xbox used 512.", Range<int>{ 512, 8192 } };
 	Setting<float> ShadowSlopeBias{ "Graphics", "ShadowSlopeBias", 0.5f,
@@ -42,7 +43,7 @@ namespace Settings
 		"Cars cast their restored shadow from the car itself: traffic and rival cars instead of a rough stand-in shape." };
 	Setting<bool> CarShadowsFromModelPlayer{ "Graphics", "CarShadowsFromModelPlayer", false,
 		"Shadow taken from player car instead of its low detail stencil shadow." };
-	Setting<float> CarShadowBlobInShadow{ "Graphics", "CarShadowBlobInShadow", 0.4f,
+	Setting<float> CarShadowBlobInShadow{ "Graphics", "CarShadowBlobInShadow", 1.0f,
 		"Strength of the shadow under cars where it overlaps a cast shadow. Lower to soften the light band between the two; 1 for the original look.",
 		Range<float>{ 0.0f, 1.0f } };
 	Setting<bool> FixCarShadowSeams{ "Graphics", "FixCarShadowSeams", true,
@@ -50,6 +51,7 @@ namespace Settings
 	Setting<float> CarBaseShadowOpacity{ "Graphics", "CarBaseShadowOpacity", 1.0f,
 		"Restores the player car base shadow that was included in other C2C ports. Opacity = 1.0 can help mask some issues "
 		"with the stencil shadowing; Xbox C2C uses 0.5, but that makes it very transparent on PC.", Range<float>{ 0.0f, 1.0f } };
+
 
 	Setting<bool> ForcePixelShader14{ "Graphics", "ForcePixelShader14", false,
 		"Builds the game's pixel shaders as ps_1_4, which it otherwise only does on AMD cards." };
