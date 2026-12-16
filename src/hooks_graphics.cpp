@@ -28,6 +28,13 @@ namespace Settings
 		"Restores shading the PC port dropped: car paint highlights, and the reflections and texture layers missing on traffic cars, rival cars and some course objects." };
 	Setting<bool> RestoreXboxShadows{ "Graphics", "RestoreXboxShadows", true,
 		"Restores the dynamic shadows the Xbox version casts from traffic cars, characters and props." };
+	Setting<bool> RestoreXboxSpecular{ "Graphics", "RestoreXboxSpecular", true,
+		"Part of RestoreXboxShading: the masked and tinted specular on car paint and reflective surfaces." };
+	Setting<int> ShadowResolution{ "Graphics", "ShadowResolution", 2048,
+		"Resolution of the restored car shadows; the Xbox used 512.", Range<int>{ 512, 8192 } };
+	Setting<float> ShadowSlopeBias{ "Graphics", "ShadowSlopeBias", 0.5f,
+		"Slope bias for the restored shadow map; raise to remove stripes on self-shadowed cars, lower if shadows lift away from them.",
+		Range<float>{ 0.0f, 8.0f } };
 	Setting<bool> ForcePixelShader14{ "Graphics", "ForcePixelShader14", false,
 		"Builds the game's pixel shaders as ps_1_4, which it otherwise only does on AMD cards." };
 
@@ -538,10 +545,6 @@ class RebuildPixelShaders : public Hook
 	static constexpr uint32_t ShadowMul_In = 0x0C0D0000;
 	static constexpr uint32_t ShadowMul_Out = 0x000C0;
 
-	// The exposure alpha op RestoreSkyGlow gives a snippet: (r0.a >= 0.5) ? c7.a : 0.
-	static constexpr uint32_t ExposureOp_In = 0x10101230;
-	static constexpr uint32_t ExposureOp_Out = 0x04C00;
-
 	// r0 = r0 * 1 and r0.a kept, entries whose snippets are empty.
 	static constexpr uint32_t NoOpColor_In = 0x0C200000;
 	static constexpr uint32_t NoOpColor_Out = 0x000C0;
@@ -577,29 +580,6 @@ class RebuildPixelShaders : public Hook
 	// Whether any instruction in tokens[from..] writes temp register n. Snippets
 	// hold no comments or defs, so every instruction is an opcode, a destination
 	// and its sources.
-	// Start of the last instruction in a token stream, or npos for an opcode this
-	// doesn't know the length of.
-	static size_t LastInstructionStart(const std::vector<uint32_t>& tokens, bool ps14)
-	{
-		size_t last = std::string::npos;
-		for (size_t i = 1; i < tokens.size();)
-		{
-			size_t length;
-			switch (tokens[i] & 0xFFFF)
-			{
-			case 0x51: length = 6; break;                                        // def
-			case 0x42: length = ps14 ? 3 : 2; break;                             // tex / texld
-			case 0x01: length = 3; break;                                        // mov
-			case 0x02: case 0x03: case 0x05: case 0x08: case 0x09: length = 4; break; // add sub mul dp3 dp4
-			case 0x04: case 0x12: case 0x50: case 0x53: length = 5; break;       // mad lrp cnd cmp
-			default: return std::string::npos;
-			}
-			last = i;
-			i += length;
-		}
-		return last;
-	}
-
 	static bool WritesTemp(const std::vector<uint32_t>& tokens, size_t from, uint32_t n)
 	{
 		for (size_t i = from; i < tokens.size();)
@@ -817,20 +797,8 @@ class RebuildPixelShaders : public Hook
 			const size_t entryStart = out.size();
 			if (!AppendOp(out, ps14 ? ColorOp_ps14_Addr : ColorOp_ps11_Addr, ColorOpRows, rgbIn[i], rgbOut[i], ps14))
 				LogMissing("colour", rgbIn[i], rgbOut[i]);
-
-			// The exposure write is one alpha-only instruction, and its stage has no
-			// colour op, so it pairs with the colour instruction before it: one slot
-			// fewer, which is what lets a reflective paint keep its specular and the
-			// shadow together.
-			const bool exposure = alphaIn[i] == ExposureOp_In && alphaOut[i] == ExposureOp_Out;
-			const size_t previous = exposure ? LastInstructionStart(out, ps14) : std::string::npos;
-			const size_t alphaStart = out.size();
 			if (!AppendOp(out, ps14 ? AlphaOp_ps14_Addr : AlphaOp_ps11_Addr, AlphaOpRows, alphaIn[i], alphaOut[i], ps14))
 				LogMissing("alpha", alphaIn[i], alphaOut[i]);
-			if (previous != std::string::npos && out.size() == alphaStart + 5 && (out[alphaStart] & 0xFFFF) == 0x50
-				&& !(out[previous] & 0x40000000) && (out[previous] & 0xFFFF) != 0x42 && (out[previous] & 0xFFFF) != 0x51
-				&& ((out[previous + 1] >> 16) & 0xF) == 0x7)
-				out[alphaStart] |= 0x40000000;
 
 			// The stand-in shares a register with combiner r1, so a snippet using r1
 			// as scratch would overwrite it.
@@ -933,8 +901,11 @@ class RebuildPixelShaders : public Hook
 		if (Settings::ForcePixelShader14)
 			*usePs14 = 1;
 
+		const bool specular = Settings::RestoreXboxSpecular;
+
 		std::string key(reinterpret_cast<const char*>(Module::exe_ptr<uint8_t>(Psd_Addr)), Psd_Size);
 		key.push_back(char(*usePs14));
+		key.push_back(char(specular));
 
 		if (auto it = ShaderCache.find(key); it != ShaderCache.end())
 		{
@@ -954,6 +925,8 @@ class RebuildPixelShaders : public Hook
 		IDirect3DPixelShader9* shader = nullptr;
 		for (size_t a = 0; a < std::size(Attempts); a++)
 		{
+			if (Attempts[a].specular && !specular)
+				continue;
 			HRESULT hr = E_FAIL;
 			if (BuildTokens(tokens, Attempts[a].specular, Attempts[a].shadow))
 				hr = device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens.data()), &shader);
@@ -1062,7 +1035,16 @@ class RestoreXboxShadows : public Hook
 {
 	static constexpr int InitShadowProjection_Addr = 0x227C0;
 	static constexpr int ShadowDepthSurface_Addr = 0x55AFCC;
-	static constexpr int ShadowMapSize = 512;
+
+	// The map is 512 square in four places: InitShadowProjection's depth surface
+	// and colour target, and SetShadowProjection's viewport. The light projection
+	// covers the same area at any size.
+	static constexpr int ShadowDepthWidth_Addr = 0x227DC;
+	static constexpr int ShadowDepthHeight_Addr = 0x227D7;
+	static constexpr int ShadowColorWidth_Addr = 0x227FD;
+	static constexpr int ShadowColorHeight_Addr = 0x227F8;
+	static constexpr int ShadowViewportSize_Addr = 0x228D6;
+	inline static int ShadowMapSize = 512;
 
 	static constexpr int SetShadow_End_Addr = 0xC48B; // ebx: stage
 	static constexpr int ClrShadow_End_Addr = 0xC545; // esi: stage
@@ -1159,7 +1141,6 @@ class RestoreXboxShadows : public Hook
 	// that both casts and receives, the traffic cars, shadows itself in stripes.
 	static constexpr int SetShadowProjection_Addr = 0x22820;
 	static constexpr int SetDefaultRenderState_Addr = 0x8880;
-	static constexpr float ShadowSlopeBias = 0.5f;
 
 	inline static SafetyHookInline SetShadowProjection_hook = {};
 	static HRESULT __cdecl SetShadowProjection_dest(void* work, uint32_t flags)
@@ -1167,7 +1148,7 @@ class RestoreXboxShadows : public Hook
 		const HRESULT result = SetShadowProjection_hook.ccall<HRESULT>(work, flags);
 		if (Settings::RestoreXboxShadows && DepthTextureSupported)
 			if (IDirect3DDevice9* device = Game::D3DDevice())
-				device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, std::bit_cast<DWORD>(ShadowSlopeBias));
+				device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, std::bit_cast<DWORD>(Settings::ShadowSlopeBias.get()));
 		return result;
 	}
 
@@ -1325,14 +1306,24 @@ public:
 		return "RestoreXboxShadows";
 	}
 
+	void declare_settings() override
+	{
+		Settings::ShadowSlopeBias.hidden(true);
+		Settings::ShadowResolution.needs_restart();
+	}
+
 	bool apply() override
 	{
+		ShadowMapSize = Settings::ShadowResolution.get();
+		for (int addr : { ShadowDepthWidth_Addr, ShadowDepthHeight_Addr, ShadowColorWidth_Addr, ShadowColorHeight_Addr, ShadowViewportSize_Addr })
+			Memory::VP::Patch(Module::exe_ptr<uint32_t>(addr), uint32_t(ShadowMapSize));
+
 		// Light space -1..1 to 0..1 with the half texel offset, and depth left 0..1.
 		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_ScaleX_Addr), 0.5f);
 		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_ScaleY_Addr), -0.5f);
 		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_ScaleZ_Addr), 1.0f);
-		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_OffsetX_Addr), 0.5f + 0.5f / ShadowMapSize);
-		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_OffsetY_Addr), 0.5f + 0.5f / ShadowMapSize);
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_OffsetX_Addr), 0.5f + 0.5f / float(ShadowMapSize));
+		Memory::VP::Patch(Module::exe_ptr<float>(ShadowBias_OffsetY_Addr), 0.5f + 0.5f / float(ShadowMapSize));
 
 		VsSetTextureTransformFlags_Ptr = reinterpret_cast<uintptr_t>(Module::exe_ptr(VsSetTextureTransformFlags_Addr));
 
