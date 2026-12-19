@@ -1284,7 +1284,6 @@ class RestoreXboxShadows : public Hook
 	static constexpr int ShaderCombined_Addr = 0xFE6F;
 	static constexpr int VsTokenBuffer_Addr = 0x58AFE0;
 	static constexpr size_t VsTokenBuffer_Size = 0x904 / 4;
-	static constexpr int Tex3Effect_Fragment_Addr = 0x2215B8;
 	static constexpr int VsMaxSlots = 128; // vs_1_1
 
 	// SetShadowProjection's game projection: half width at +12, half height at +8.
@@ -1298,7 +1297,14 @@ class RestoreXboxShadows : public Hook
 	// the sun barely move, clears it. In the combined shaders r11 holds the object
 	// space position, r10 the object space normal and c37 the object space sun
 	// direction; c50 is unused by the game and holds (1, 0, 0, offset).
+	//
+	// The effect projects through c51 to c54, which the game's vertex shaders never
+	// read, and not through the matrix the game's own stage 3 effects use. That
+	// matrix is the headlight's whenever one is lit, and models using this effect
+	// would project the headlight texture onto themselves. c51 to c54 hold the shadow
+	// matrix while the shadow map is bound and zero otherwise.
 	static constexpr int NormalOffset_Const = 50;
+	static constexpr int ShadowMatrix_Const = 51;
 	static constexpr int NormalOffsetEffect_Slots = 11;
 	static constexpr uint32_t NormalOffsetEffect[] = {
 		0x08, 0x80080008, 0x80E4000A, 0xA0E40025,             // dp3 r8.w, r10, c37
@@ -1308,11 +1314,37 @@ class RestoreXboxShadows : public Hook
 		0x05, 0x80080008, 0x80FF0008, 0xA0FF0032,             // mul r8.w, r8.w, c50.w
 		0x04, 0x80070008, 0x80E4000A, 0x80FF0008, 0x80E4000B, // mad r8.xyz, r10, r8.w, r11
 		0x01, 0x80080008, 0x80FF000B,                         // mov r8.w, r11.w
-		0x09, 0xE0010003, 0x80E40008, 0xA0E40050,             // dp4 oT3.x, r8, c80
-		0x09, 0xE0020003, 0x80E40008, 0xA0E40051,             // dp4 oT3.y, r8, c81
-		0x09, 0xE0040003, 0x80E40008, 0xA0E40052,             // dp4 oT3.z, r8, c82
-		0x09, 0xE0080003, 0x80E40008, 0xA0E40053,             // dp4 oT3.w, r8, c83
+		0x09, 0xE0010003, 0x80E40008, 0xA0E40033,             // dp4 oT3.x, r8, c51
+		0x09, 0xE0020003, 0x80E40008, 0xA0E40034,             // dp4 oT3.y, r8, c52
+		0x09, 0xE0040003, 0x80E40008, 0xA0E40035,             // dp4 oT3.z, r8, c53
+		0x09, 0xE0080003, 0x80E40008, 0xA0E40036,             // dp4 oT3.w, r8, c54
 	};
+
+	// The same projection without the normal offset, for models with no normals.
+	static constexpr uint32_t PlainEffect[] = {
+		0x09, 0xE0010003, 0x80E4000B, 0xA0E40033,             // dp4 oT3.x, r11, c51
+		0x09, 0xE0020003, 0x80E4000B, 0xA0E40034,             // dp4 oT3.y, r11, c52
+		0x09, 0xE0040003, 0x80E4000B, 0xA0E40035,             // dp4 oT3.z, r11, c53
+		0x09, 0xE0080003, 0x80E4000B, 0xA0E40036,             // dp4 oT3.w, r11, c54
+	};
+
+	// The matrix goes from object space to the map, so it differs for every model:
+	// vsSetWorldMatrix has vsSetTextureTransformFlags upload each stage's again. This
+	// runs just before that upload, with the stage in ebx and the transposed matrix on
+	// the stack. The flags tell the shadow from the headlight, which uses projected 3.
+	static constexpr int TextureTransformUpload_Addr = 0x11357;
+	static constexpr int TextureTransformFlags_Addr = 0x55DEE4; // per stage
+	inline static SafetyHookMid TextureTransformUpload_hook = {};
+	static void TextureTransformUpload_dest(safetyhook::Context& ctx)
+	{
+		if (ctx.ebx != 3)
+			return;
+
+		static constexpr float Zero[16] = {};
+		const bool shadow = Module::exe_ptr<uint32_t>(TextureTransformFlags_Addr)[3] == TextureTransform_Projected4;
+		if (IDirect3DDevice9* device = Game::D3DDevice())
+			device->SetVertexShaderConstantF(ShadowMatrix_Const, shadow ? reinterpret_cast<const float*>(ctx.esp + 4) : Zero, 4);
+	}
 
 	inline static bool DepthTextureSupported = false;
 
@@ -1431,11 +1463,50 @@ class RestoreXboxShadows : public Hook
 
 	inline static bool ShadowBound = false;
 
+	// The car headlight beam is also projected through texture stage 3, and a draw
+	// samples one texture per stage, so the shadow map stays unbound on stages whose
+	// scene effect flags include the headlight.
+	static constexpr int SceneEffectWork_Addr = 0x39F5EC; // pointer to the scene effect event data, flags in its first byte
+	static constexpr uint8_t SceneEffect_HeadLight = 8;
+
+	static bool HeadLightOn()
+	{
+		const uint8_t* work = *Module::exe_ptr<const uint8_t*>(SceneEffectWork_Addr);
+		return work && (*work & SceneEffect_HeadLight);
+	}
+
+	// The color entry count and second color entry WriteCombiners overwrites. The
+	// game's own stage 3 effects never write them, so they keep the shadow's
+	// values until put back.
+	struct CombinerSave
+	{
+		uint32_t colorCount, secondIn, secondOut;
+	};
+	inline static CombinerSave Saved;
+
+	static void RestoreCombiners(uint32_t stage)
+	{
+		uint8_t* block = Module::exe_ptr<uint8_t>(CombinerStage_Addr) + stage * CombinerStage_Size;
+		auto* counts = reinterpret_cast<uint32_t*>(block);
+		auto* entries = reinterpret_cast<uint32_t*>(block + 8);
+		counts[0] = Saved.colorCount;
+		entries[8] = Saved.secondIn;
+		entries[9] = Saved.secondOut;
+	}
+
+	static constexpr D3DSAMPLERSTATETYPE SamplerStates[] = {
+		D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_BORDERCOLOR, D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER
+	};
+	inline static DWORD SavedSamplerStates[std::size(SamplerStates)] = {};
+
 	static void WriteCombiners(uint32_t stage)
 	{
 		uint8_t* block = Module::exe_ptr<uint8_t>(CombinerStage_Addr) + stage * CombinerStage_Size;
 		auto* counts = reinterpret_cast<uint32_t*>(block);
 		auto* entries = reinterpret_cast<uint32_t*>(block + 8); // 8 dwords per entry: rgb in, out, alpha in, out, ...
+
+		if (!ShadowBound)
+			Saved = { counts[0], entries[8], entries[9] };
 
 		// r1 = c0 + t, r1.a = c0.a + t.a, then r0 *= r1, r0.a kept
 		counts[0] = 2;
@@ -1464,11 +1535,20 @@ class RestoreXboxShadows : public Hook
 		if (!Settings::RestoreXboxShadows || !Settings::RestoreXboxShading || !DepthTextureSupported || !device || stage > 3)
 			return;
 
+		if (HeadLightOn())
+			return;
+
 		IDirect3DTexture9* texture = ShadowDepthTexture();
 		if (!texture)
 			return;
 		device->SetTexture(stage, texture);
 		texture->Release();
+
+		// The headlight sets this stage's addressing and filters but not the border
+		// colour, so whatever sampler state is left here carries into its draws.
+		if (!ShadowBound)
+			for (size_t i = 0; i < std::size(SamplerStates); i++)
+				device->GetSamplerState(stage, SamplerStates[i], &SavedSamplerStates[i]);
 
 		// Outside the map is lit, as the console's white border colour gives.
 		device->SetSamplerState(stage, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER);
@@ -1503,9 +1583,16 @@ class RestoreXboxShadows : public Hook
 		// coordinate source.
 		const uint32_t stage = ctx.esi;
 		if (IDirect3DDevice9* device = Game::D3DDevice(); device && stage <= 3)
+		{
 			device->SetTextureStageState(stage, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+			for (size_t i = 0; i < std::size(SamplerStates); i++)
+				device->SetSamplerState(stage, SamplerStates[i], SavedSamplerStates[i]);
+		}
 		if (stage <= 3)
+		{
 			*Module::exe_ptr<uint32_t>(TextureMode_Addr + stage * 16) = 0;
+			RestoreCombiners(stage);
+		}
 		*Module::exe_ptr<uint32_t>(ConstructShader_Addr) = 1;
 	}
 
@@ -1604,10 +1691,8 @@ class RestoreXboxShadows : public Hook
 		size_t effectSize = std::size(NormalOffsetEffect);
 		if (!hasNormal || slots + NormalOffsetEffect_Slots > VsMaxSlots)
 		{
-			effect = Module::exe_ptr<uint32_t>(Tex3Effect_Fragment_Addr) + 1;
-			effectSize = 0;
-			while (effect[effectSize] != 0x0000FFFF)
-				effectSize++;
+			effect = PlainEffect;
+			effectSize = std::size(PlainEffect);
 		}
 
 		if (!end || slots + 4 > VsMaxSlots || end + effectSize + 1 > VsTokenBuffer_Size)
@@ -1654,13 +1739,14 @@ public:
 		InitShadowProjection_hook = safetyhook::create_inline(Module::exe_ptr(InitShadowProjection_Addr), InitShadowProjection_dest);
 		SetShadow_hook = safetyhook::create_mid(Module::exe_ptr(SetShadow_End_Addr), SetShadow_dest);
 		ClrShadow_hook = safetyhook::create_mid(Module::exe_ptr(ClrShadow_End_Addr), ClrShadow_dest);
+		TextureTransformUpload_hook = safetyhook::create_mid(Module::exe_ptr(TextureTransformUpload_Addr), TextureTransformUpload_dest);
 		ShaderCombined_hook = safetyhook::create_mid(Module::exe_ptr(ShaderCombined_Addr), ShaderCombined_dest);
 		SetShadowProjection_hook = safetyhook::create_inline(Module::exe_ptr(SetShadowProjection_Addr), SetShadowProjection_dest);
 		SetDefaultRenderState_hook = safetyhook::create_inline(Module::exe_ptr(SetDefaultRenderState_Addr), SetDefaultRenderState_dest);
 		PutModel_hook = safetyhook::create_inline(Module::exe_ptr(PutModel_Addr), PutModel_dest);
 		ChangeMatAttribute_CullMode_hook = safetyhook::create_mid(Module::exe_ptr(ChangeMatAttribute_CullMode_Addr), ChangeMatAttribute_CullMode_dest);
 
-		return InitShadowProjection_hook && SetShadow_hook && ClrShadow_hook && ShaderCombined_hook
+		return InitShadowProjection_hook && SetShadow_hook && ClrShadow_hook && TextureTransformUpload_hook && ShaderCombined_hook
 			&& SetShadowProjection_hook && SetDefaultRenderState_hook && PutModel_hook && ChangeMatAttribute_CullMode_hook;
 	}
 
